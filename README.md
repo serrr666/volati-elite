@@ -1,6 +1,8 @@
-# Volati Elite
+# Volati Elite — Volatility 3 GUI for Memory Forensics
 
-Volati Elite is a Windows desktop interface for [Volatility 3](https://github.com/volatilityfoundation/volatility3). It brings plugin execution, result analysis and investigation notes into a single and simple workspace.
+**Volati Elite** is a portable Windows GUI for [Volatility 3](https://github.com/volatilityfoundation/volatility3). Open a RAM dump, run memory forensics plugins, and investigate processes, network connections and extracted files in one local workspace. Filter and export results, and keep notes linked to the rows you found.
+
+This is the official `serrr666/volati-elite` repository for the source code, Windows test builds and issue tracking.
 
 ## Download
 
@@ -50,4 +52,4 @@ Bug reports are welcome in [Issues](https://github.com/serrr666/volati-elite/iss
 
 [Volatility Software License 1.0](LICENSE). Third-party notices and bundled font licenses are included in the repository. Volatility 3 is developed by the Volatility Foundation.
 
-Project: [serrr666](https://github.com/serrr666).
+Created by [serrr666](https://github.com/serrr666).
