@@ -38,7 +38,7 @@
       <p class="subtitle">A portable GUI for Volatility 3 memory forensics.</p>
       <p class="description">Open a RAM dump, inspect processes and network connections, filter results, and keep notes linked to the rows you found. Volati Elite runs as a standalone Windows application.</p>
       <div class="actions">
-        <a class="button primary" href="https://github.com/serrr666/volati-elite">View the GitHub repository</a>
+        <a class="button primary" href="https://github.com/serrr666/volati-elite">volati-elite on GitHub</a>
         <a class="button" href="https://github.com/serrr666/volati-elite/releases">Download a Windows build</a>
       </div>
     </section>
@@ -54,6 +54,14 @@
         <li>Review extracted files and their hashes. See the run log and parameters when you need to repeat a command.</li>
       </ul>
       <p>Volati Elite uses the <a href="https://github.com/volatilityfoundation/volatility3">Volatility 3 framework</a>. Parsing depends on the type of memory image and availability of matching kernel data.</p>
+    </section>
+    <section class="details">
+      <h2>Get started with a Windows memory dump</h2>
+      <ol>
+        <li>Download <code>VolatiElite.exe</code> from the GitHub releases and open your memory image. The app reads the image from its existing location.</li>
+        <li>Start with <code>PsList</code> or <code>PsTree</code> to review processes. Use <code>CmdLine</code> for command lines and <code>NetScan</code> for network artifacts.</li>
+        <li>Filter the results, bookmark rows for follow-up, or export the table as CSV or JSON. The run log records the Volatility arguments.</li>
+      </ol>
     </section>
   </main>
   <footer class="frame site-footer"><a href="https://github.com/serrr666">serrr666 on GitHub</a><a href="https://github.com/serrr666/volati-elite/issues">Report an issue</a></footer>
