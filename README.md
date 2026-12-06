@@ -32,6 +32,10 @@ The original image is read from its existing location. Case data, results, cache
 
 Windows is the desktop target. Analysis support for Windows, Linux and macOS images depends on the bundled Volatility plugins, image format and available kernel data.
 
+## Example memory analysis
+
+![Volati Elite walkthrough from opening a memory dump to reviewing plugin results and recording findings](docs/images/triage-demo.gif)
+
 ## Screenshots
 
 ### Home
