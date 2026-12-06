@@ -36,6 +36,10 @@ Windows is the desktop target. Analysis support for Windows, Linux and macOS ima
 
 ![Volati Elite walkthrough from opening a memory dump to reviewing plugin results and recording findings](docs/images/triage-demo.gif)
 
+### Pipelines, timeline, and batch runs
+
+![Volati Elite walkthrough of favorite plugins, a 14-plugin batch, pipelines, the timeline, case-wide search, and file recovery](docs/images/pipelines-timeline-demo.gif)
+
 ## Screenshots
 
 ### Home
