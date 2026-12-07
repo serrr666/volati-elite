@@ -6,9 +6,11 @@ This is the official `serrr666/volati-elite` repository for the source code, Win
 
 ## Download
 
-[Windows x64 portable test build](https://github.com/serrr666/volati-elite/releases/tag/v0.4.18-test.1)
+[Windows x64 portable test builds](https://github.com/serrr666/volati-elite/releases)
 
 Download `VolatiElite.exe` from the release assets and run it.
+
+The portable build targets Windows x64 and was tested on Windows 11. The bundled Qt 6.12 runtime lists Windows 10 version 1809 or later as its Windows 10 baseline. The executable needs a writable Windows temporary folder with room for roughly 550 MiB of unpacked runtime files, plus free space for case data. [Qt platform support](https://doc.qt.io/qt-6.12/windows.html)
 
 ## Quick start
 
@@ -30,7 +32,7 @@ The original image is read from its existing location. Case data, results, cache
 - English, Russian, Simplified Chinese, Spanish, German and French interfaces.
 - Light and dark themes.
 
-Windows is the desktop target. Analysis support for Windows, Linux and macOS images depends on the bundled Volatility plugins, image format and available kernel data.
+Windows is the desktop target. Analysis support for Windows, Linux and macOS images depends on the bundled Volatility plugins, image format and available kernel data. Compressed AVML images require an external compatible Snappy library.
 
 ## Example memory analysis
 

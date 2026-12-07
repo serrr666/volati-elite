@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from fastapi.testclient import TestClient
 
-from volstudio import catalog, db, runner
+from volstudio import catalog, db, run_deletion, runner
 from volstudio.app import app
 from volstudio.security import API_TOKEN, TOKEN_HEADER
 
@@ -32,6 +32,118 @@ def insert_run(run_id, plugin, *, sha='a' * 64, status='completed', error=None, 
 
 def insert_row(run_id, data):
     db.execute('INSERT INTO result_rows VALUES(?,0,0,?)', (run_id, json.dumps(data)))
+
+
+def test_failed_image_verification_keeps_saved_result_pipelines_usable(client,tmp_path):
+    db.execute("UPDATE cases SET path=?,kind='evidence',hash_status='pending' WHERE id='case'",(str(tmp_path/'missing.mem'),))
+    insert_run('saved','windows.pslist.PsList')
+    insert_row('saved',{'PID':17})
+    db.update_run('saved',row_count=1,columns_json='["PID"]')
+    insert_run('waiting','windows.pslist.PsList',status='queued')
+    saved_pipeline={'source':'results','source_run':'saved','steps':[{'op':'select','fields':['PID']}]}
+    image_pipeline={'source':'image','steps':[{'op':'select','fields':['Text']}]}
+    endpoint='/api/cases/case/pipeline'
+    first=client.post(endpoint,json=saved_pipeline)
+    second=client.post(endpoint,json=image_pipeline)
+    assert first.status_code == second.status_code == 201
+    runner.hash_case('case')
+    assert db.one("SELECT hash_status FROM cases WHERE id='case'")['hash_status']=='failed'
+    runs={r['id']:r['status'] for r in client.get('/api/cases/case/runs').json()}
+    assert runs['saved']=='completed' and runs[first.json()['id']]=='queued'
+    assert runs['waiting']==runs[second.json()['id']]=='failed'
+    assert client.post(endpoint,json=image_pipeline).status_code==409
+    assert client.post(endpoint,json=saved_pipeline).status_code==201
+    assert client.post('/api/cases/case/runs',json={'plugin':'windows.pslist.PsList'}).status_code==409
+
+
+def test_exact_values_survive_sort_filter_display_bookmark_and_copy(client):
+    insert_run('exact', 'windows.pslist.PsList')
+    addresses = [2**64-1, str(2**64-2), 2**53+3, str(2**53+2), -(2**63)-2, -(2**63)-1]
+    db.update_run('exact', row_count=len(addresses), columns_json='["Address","Score","CreateTime"]')
+    base = '/api/runs/exact'
+    for i, address in enumerate(addresses):
+        db.execute("INSERT INTO result_rows VALUES('exact',?,0,?)", (i, json.dumps({
+            'Address': address, 'Score': 1.0000000000000002 if i else 1.0,
+            'CreateTime': '2026-01-01T00:00:00Z',
+        })))
+    for direction in ('asc','desc'):
+        params = {'sort':'Address','direction':direction,'display':True}
+        page = client.get(base+'/rows',params=params).json()
+        expected = sorted(map(int, addresses),reverse=direction=='desc')
+        assert [r['data']['Address'] for r in page['rows']] == list(map(str,expected))
+        exported = client.get(base+'/export', params={'format':'json','sort':'Address','direction':direction}).json()
+        assert [r['Address'] for r in exported] == sorted(addresses,key=int,reverse=direction=='desc')
+    values = client.get(base+'/values', params={'column':'Score'}).json()['values']
+    assert [(v['token'],v['count']) for v in values] == [('real:1.0',1), ('real:1.0000000000000002',5)]
+    filtered = client.get(base+'/rows', params={'filters':json.dumps({'Score':{'exclude':False,'values':[values[0]['token']]}})})
+    assert filtered.json()['rows'][0]['data']['Address'] == addresses[0]
+    assert json.loads(client.get(base+'/rows/0/json').json())['Address'] == addresses[0]
+    assert client.get(base+'/rows/0',params={'display':True}).json()['data']['Address'] == str(addresses[0])
+    assert client.post('/api/cases/case/bookmarks',json={'run_id':'exact','row_idx':0,'note':'check address'}).status_code == 201
+    assert client.get('/api/cases/case/bookmarks?display=true').json()[0]['data']['Address'] == str(addresses[0])
+    events=client.get('/api/cases/case/timeline?display=true').json()['events']
+    assert next(e for e in events if e['row_idx']==0)['data']['Address'] == str(addresses[0])
+
+
+def test_delete_run_removes_only_its_results(client, tmp_path):
+    source = tmp_path / 'evidence.mem'
+    source.write_bytes(b'evidence')
+    db.execute("UPDATE cases SET path=?,kind='evidence' WHERE id='case'", (str(source),))
+    for run_id in ('delete-one', 'keep-one'):
+        output = db.DATA / 'cases' / 'case' / 'runs' / run_id
+        output.mkdir(parents=True)
+        (output / 'artifact.bin').write_bytes(run_id.encode())
+        insert_run(run_id, 'windows.pslist.PsList', output=str(output))
+        insert_row(run_id, {'PID': 4})
+        assert client.post('/api/cases/case/bookmarks', json={
+            'run_id': run_id, 'row_idx': 0, 'note': run_id,
+        }).status_code == 201
+        db.execute('INSERT INTO timeline_events VALUES (?,0,?,?,?)',
+                   (run_id, 'CreateTime', db.now(), db.now()))
+        db.execute('INSERT INTO timeline_index(run_id,row_count) VALUES (?,1)', (run_id,))
+
+    result = client.delete('/api/runs/delete-one')
+    assert result.status_code == 200
+    assert result.json() == {'ok': True, 'cleanup_pending': False}
+    assert client.delete('/api/runs/delete-one').status_code == 404
+    assert [run['id'] for run in client.get('/api/cases/case/runs').json()] == ['keep-one']
+    assert client.get('/api/cases/case/notebook').json()['text'] == 'keep notes'
+    assert source.read_bytes() == b'evidence'
+    root = db.DATA / 'cases' / 'case' / 'runs'
+    assert not (root / 'delete-one').exists()
+    assert (root / 'keep-one' / 'artifact.bin').read_bytes() == b'keep-one'
+    for table in ('result_rows', 'bookmarks', 'timeline_events', 'timeline_index'):
+        assert db.all_rows(f'SELECT run_id FROM {table}') == [{'run_id': 'keep-one'}]
+
+
+def test_delete_run_guards_active_work_and_retries_file_cleanup(client, monkeypatch):
+    insert_run('empty', 'windows.pslist.PsList')
+    insert_run('dependent', 'studio.Pipeline', status='queued')
+    db.execute("UPDATE runs SET purpose='pipeline',params=? WHERE id='dependent'",
+               (json.dumps({'source': 'results', 'source_run': 'empty'}),))
+    assert client.delete('/api/runs/dependent').status_code == 409
+    assert client.delete('/api/runs/empty').status_code == 409
+    db.update_run('dependent', status='completed')
+    output = db.DATA / 'cases' / 'case' / 'runs' / 'empty'
+    output.mkdir(parents=True)
+    evidence = output / 'evidence.mem'
+    evidence.write_bytes(b'keep')
+    db.execute("UPDATE cases SET path=?,kind='evidence' WHERE id='case'", (str(evidence),))
+    assert client.delete('/api/runs/empty').status_code == 409
+    assert evidence.read_bytes() == b'keep'
+    db.execute("UPDATE cases SET kind='demo' WHERE id='case'")
+
+    def blocked(_):
+        raise PermissionError('locked')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run_deletion.shutil, 'rmtree', blocked)
+        assert client.delete('/api/runs/empty').json() == {'ok': True, 'cleanup_pending': True}
+    assert output.exists()
+    run_deletion.cleanup_pending()
+    assert not output.exists()
+    assert db.all_rows('SELECT run_id FROM deleted_run_outputs') == []
+    assert [run['id'] for run in client.get('/api/cases/case/runs').json()] == ['dependent']
 
 
 def test_preferences_hide_recent_without_losing_case_and_preserve_favorites(client):
@@ -59,6 +171,88 @@ def test_dumpfiles_uses_address_kind_from_matching_snapshot(client, major, info_
     assert client.get('/api/runs/info/rows/0/dumpfiles').status_code == 409
 
 
+def test_case_search_scans_saved_rows_and_keeps_source_identity(client):
+    insert_run('older', 'qa.First')
+    insert_run('newer', 'qa.Second')
+    insert_run('unfinished', 'qa.Partial', status='indexing')
+    insert_row('unfinished', {'Name': 'Straße.exe'})
+    db.update_run('unfinished', row_count=1)
+    db.update_run('older', row_count=1)
+    db.update_run('newer', row_count=3002)
+    insert_row('older', {'Args': ['prefix', r'C:\Temp\Straße.exe']})
+    with db.connection() as conn:
+        conn.executemany("INSERT INTO result_rows VALUES('newer',?,0,?)", (
+            (idx,json.dumps({'STRASSE':'unrelated'} if idx<3000 else {'PID':2**64-1,'Name':'Straße.exe'}))
+            for idx in range(3002)))
+        conn.execute("INSERT INTO cases(id,name,path,os,size,created) VALUES('other','Other','fixture','windows',1,?)",(db.now(),))
+        conn.execute("INSERT INTO runs(id,case_id,plugin,params,status,created,row_count) VALUES('elsewhere','other','qa.Elsewhere','{}','completed',?,1)",(db.now(),))
+        conn.execute("INSERT INTO result_rows VALUES('elsewhere',0,0,?)",(json.dumps({'Name':'Straße.exe'}),))
+    endpoint = '/api/cases/case/result-search'
+    first = client.get(endpoint, params={'q':'STRASSE'}).json()
+    assert first['matches'] == [] and first['next_cursor']
+    second = client.get(endpoint, params={'q':'STRASSE','cursor':first['next_cursor']}).json()
+    assert [(row['run_id'],row['index'],row['column']) for row in second['matches']] == [
+        ('newer',3000,'Name'), ('newer',3001,'Name'), ('older',0,'Args')]
+    assert second['next_cursor'] is None
+    found = client.get(endpoint, params={'q':str(2**64-1),'cursor':first['next_cursor']}).json()['matches']
+    assert found[0]['preview'] == str(2**64-1)
+    assert client.get('/api/runs/newer/rows/3000?display=true').json()['data']['Name']=='Straße.exe'
+    assert client.get(endpoint, params={'q':'STRASSE','cursor':'[1,2,3]'}).status_code==422
+
+
+def test_case_search_has_no_empty_final_page_and_keeps_context(client):
+    insert_run('network','windows.netscan.NetScan')
+    records = [{'PID':2048+i,'Owner':f'proc{i}.exe','ForeignAddr':'192.0.2.123'} for i in range(50)]
+    with db.connection() as conn:
+        conn.executemany("INSERT INTO result_rows VALUES('network',?,0,?)", (
+            (idx,json.dumps(row)) for idx,row in enumerate(records)))
+    db.update_run('network',row_count=len(records))
+    endpoint = '/api/cases/case/result-search'
+    result = client.get(endpoint, params={'q':'192.0.2.123'}).json()
+    assert len(result['matches']) == 50 and result['next_cursor'] is None
+    assert result['matches'][0]['context'] == 'proc0.exe · PID 2048'
+    assert client.get(endpoint, params={'q':'2048'}).json()['matches'][0]['context'] == 'proc0.exe'
+
+
+def test_filescan_alternatives_only_include_same_path_and_unique_addresses(client):
+    insert_run('files', 'windows.filescan.FileScan')
+    rows = [('0x10',r'C:\Temp\Sample.exe'),(32,r'c:\temp\sample.exe'),
+            ('0X20',r'C:\Temp\SAMPLE.EXE'),('0x30',r'C:\Other\Sample.exe'),(0,r'C:\Temp\Sample.exe')]
+    with db.connection() as conn:
+        conn.executemany("INSERT INTO result_rows VALUES('files',?,0,?)", (
+            (idx,json.dumps({'Offset':address,'Name':path})) for idx,(address,path) in enumerate(rows)))
+    result = client.get('/api/runs/files/rows/0/dumpfiles?candidates=true').json()
+    assert result == {'address':'0x10','parameter':None,'path':rows[0][1],'alternatives':['0x20'],'next_after':None}
+
+
+def test_dumpfiles_outcomes_and_binary_preview(client,tmp_path):
+    import logging
+    from volstudio.file_extraction import DIAGNOSTICS, DumpDiagnostics
+
+    root = tmp_path / 'extracted'
+    root.mkdir()
+    artifact = root/'sample.dat'
+    artifact.write_bytes(b'%PDF-'+b'X'*500)
+    insert_run('dump','windows.dumpfiles.DumpFiles',output=str(root))
+    db.update_run('dump',params=json.dumps({'virtaddr':[32,64,96,128]}),row_count=2,columns_json='["FileObject","Result"]')
+    insert_row('dump',{'FileObject':'0x20','Result':artifact.name})
+    db.execute("INSERT INTO result_rows VALUES('dump',1,0,?)", (json.dumps({'FileObject':'0x80','Result':'Error dumping file'}),))
+    handler = DumpDiagnostics(root/DIAGNOSTICS)
+    for msg in ('Unable to dump file at 0x20','Cannot extract file at 0x60','No data is cached for the file at 0x80'):
+        handler.handle(logging.LogRecord('dumpfiles',logging.DEBUG,__file__,1,msg,(),None))
+    base = '/api/runs/dump'
+    rows = client.get(base+'/dumpfiles-outcome').json()
+    assert [(row['address'],row['status'],row['partial']) for row in rows] == [
+        ('0x20','saved',True), ('0x40','no_data',False), ('0x60','read_error',False), ('0x80','no_data',False)]
+    assert rows[0]['files']==[artifact.name]
+    assert client.get(base+'/artifact-preview',params={'name':artifact.name}).json() == {
+        'signature':'PDF','bytes_read':128,'hex':artifact.read_bytes()[:128].hex(' ')}
+    assert client.get(base+'/artifact-preview',params={'name':DIAGNOSTICS}).status_code==404
+    assert client.get(base+'/artifact-preview',params={'name':'../private.db'}).status_code==404
+    db.update_run('dump',status='failed')
+    assert all(row['status']=='failed' for row in client.get(base+'/dumpfiles-outcome').json())
+
+
 def test_extracted_file_digests_refresh_when_file_changes(client, tmp_path):
     root = tmp_path / 'extracted'
     root.mkdir()
@@ -73,6 +267,26 @@ def test_extracted_file_digests_refresh_when_file_changes(client, tmp_path):
         assert result == {'md5': hashlib.md5(content).hexdigest(), 'sha256': hashlib.sha256(content).hexdigest()}
     (root / 'engine.log').write_text('internal output')
     assert client.get(endpoint, params={'name': 'engine.log'}).status_code == 404
+
+
+def test_dumpfiles_outcomes_mark_missing_previously_saved_artifacts(client, tmp_path):
+    insert_run('dump', 'windows.dumpfiles.DumpFiles', output=str(tmp_path))
+    db.update_run('dump', params=json.dumps({'physaddr': [32, 64]}),
+                  row_count=3, columns_json='["FileObject","Result"]')
+    records = [(32, 'sample.dat'), (32, 'sample.img'), (64, 'missing.dat')]
+    with db.connection() as conn:
+        conn.executemany("INSERT INTO result_rows VALUES('dump',?,0,?)", (
+            (idx, json.dumps({'FileObject': address, 'Result': filename}))
+            for idx, (address, filename) in enumerate(records)
+        ))
+    (tmp_path / 'sample.dat').write_bytes(b'cached bytes')
+    endpoint = '/api/runs/dump/dumpfiles-outcome'
+    assert client.get(endpoint).json() == [
+        {'address': '0x20', 'kind': 'physaddr', 'status': 'saved',
+         'files': ['sample.dat'], 'missing_files': ['sample.img'], 'partial': False},
+        {'address': '0x40', 'kind': 'physaddr', 'status': 'unavailable',
+         'files': [], 'missing_files': ['missing.dat'], 'partial': False},
+    ]
 
 
 def test_extracted_file_digests_do_not_reuse_hash_after_rewrite_with_restored_mtime(client, tmp_path):
@@ -245,3 +459,28 @@ def test_restart_exposes_interrupted_detection_and_preserves_queued_detection(cl
     assert db.one("SELECT detect_status FROM cases WHERE id='case'")['detect_status'] == 'interrupted'
     assert db.one("SELECT status FROM runs WHERE id='detect'")['status'] == 'interrupted'
     assert client.get('/api/workspace/pulse').json()['busy'] == 0
+
+
+def test_changing_os_does_not_keep_the_previous_systems_kernel_banner(client):
+    db.execute("UPDATE cases SET detected_banner='ntkrnlmp.pdb|OLD|1',detect_status='complete' WHERE id='case'")
+    endpoint = '/api/cases/case'
+    assert client.patch(endpoint, json={'os': 'windows'}).json()['detected_banner'] == 'ntkrnlmp.pdb|OLD|1'
+    case = client.patch(endpoint, json={'os': 'linux'}).json()
+    assert (case['os'], case['detect_status'], case['detected_banner']) == ('linux', 'manual', '')
+
+
+def test_out_of_range_sqlite_pagination_is_rejected(client):
+    insert_run('pagination', 'windows.pslist.PsList')
+    db.update_run('pagination', row_count=1, columns_json='["PID"]')
+    insert_row('pagination', {'PID': 42, 'CreateTime': '2026-01-01T00:00:00Z'})
+    beyond_sqlite = 2**63
+    for path in (
+        f'/api/runs/pagination/rows?offset={beyond_sqlite}',
+        f'/api/runs/pagination/values?column=PID&offset={beyond_sqlite}',
+        f'/api/runs/pagination/rows/{beyond_sqlite}',
+        f'/api/runs/pagination/rows/{beyond_sqlite}/json',
+        f'/api/cases/case/timeline?offset={beyond_sqlite}',
+    ):
+        assert client.get(path).status_code == 422
+    assert client.post('/api/cases/case/bookmarks', json={'run_id': 'pagination', 'row_idx': beyond_sqlite}).status_code == 422
+    assert client.get(f'/api/runs/pagination/rows?offset={beyond_sqlite-1}').json()['rows'] == []

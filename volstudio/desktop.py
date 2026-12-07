@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import __version__
+from .local_server import acquire_profile, publish_ready, serve
 
 
 def main():
@@ -44,15 +44,12 @@ def main():
         sys.stderr=open(data/"desktop-error.log","a",encoding="utf-8",buffering=1)
     logging.basicConfig(filename=data/"application.log",level=logging.INFO,encoding="utf-8",format="%(asctime)s %(levelname)s %(message)s")
     if len(sys.argv)>1 and sys.argv[1]=="--serve":
-        import uvicorn
-        (data/'desktop-ready.json').write_text(json.dumps({'port':int(sys.argv[2]),'pid':os.getpid(),'version':__version__,'token':API_TOKEN}),encoding='utf8')
-        uvicorn.run("volstudio.app:app",host="127.0.0.1",port=int(sys.argv[2]),log_config=None,access_log=False)
-        return 0
-    from .desktop_runtime import configure_graphics,dispose_webengine,CloseGate
+        return serve(data,int(sys.argv[2]),log_config=None,access_log=False)
+    from .desktop_runtime import configure_graphics,dispose_webengine,CloseGate,local_download
     graphics_mode=configure_graphics()
     from PySide6.QtCore import qVersion
     from shiboken6 import delete as delete_qobject
-    from PySide6.QtCore import QEvent,QFile,QLockFile,QObject,Qt,QTimer,QUrl,Slot
+    from PySide6.QtCore import QEvent,QFile,QObject,Qt,QTimer,QUrl,Slot
     from PySide6.QtGui import QColor,QDesktopServices,QFont,QIcon,QPainter,QPixmap
     from PySide6.QtWidgets import QApplication,QFileDialog,QMainWindow,QMessageBox,QSplashScreen,QWidget
     from PySide6.QtWebEngineCore import QWebEngineDownloadRequest,QWebEnginePage,QWebEngineProfile,QWebEngineScript,QWebEngineUrlRequestInterceptor,QWebEngineSettings
@@ -82,9 +79,8 @@ def main():
     application.setOrganizationName("Vol3Studio")
     # One worker queue and one session key per profile. A second desktop must
     # never reset active jobs or overwrite desktop-ready.json for the first.
-    profile_lock=QLockFile(str(data.resolve()/'.studio.lock'))
-    profile_lock.setStaleLockTime(0)
-    if not profile_lock.tryLock(0):
+    profile_lock=acquire_profile(data)
+    if profile_lock is None:
         QMessageBox.information(None,'volati elite',native_text(
             'This workspace is already open in another volati elite window. Switch to that window.',
             'Это рабочее пространство уже открыто в другом окне volati elite. Переключитесь в него.'))
@@ -268,7 +264,7 @@ def main():
         def download(self,request):
             if self.shutting_down:
                 request.cancel();return
-            if request.url().scheme()!='http' or request.url().host()!='127.0.0.1' or request.url().port()!=port:
+            if not local_download(request,self.page,port):
                 request.cancel();return
             from . import db
             initial=str(Path(db.settings().get('last_export_directory',''))/request.suggestedFileName())
@@ -355,7 +351,7 @@ def main():
     def ready():
         if server.started:
             timer.stop()
-            (data/"desktop-ready.json").write_text(json.dumps({"port":port,"pid":os.getpid(),"version":__version__,"token":API_TOKEN}),encoding="utf-8")
+            publish_ready(data,port)
             window.view.load(QUrl(f"http://127.0.0.1:{port}/"))
             window.show()
             splash.finish(window)
@@ -367,4 +363,5 @@ def main():
     timer.start(100)
     result=application.exec()
     server.should_exit=True
+    (data/'desktop-ready.json').unlink(missing_ok=True)
     return result

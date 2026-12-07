@@ -342,6 +342,31 @@ Object.assign(en,{
  'Не показывать при запуске':'Do not show at startup',
  'Вернуть':'Restore',
  'Показать подсказку на боковой панели':'Show sidebar tip',
+ 'Папка недоступна и пропускается при анализе':'Folder unavailable and skipped during analysis',
+ "Поиск по результатам кейса":"Search case results",
+ "PID, IP, путь или имя файла":"PID, IP, path or file name",
+ "Ищем в сохранённых результатах…":"Searching saved results…",
+ "Поиск по завершённым запускам текущего кейса.":"Search completed runs in this case.",
+ "Строка {0}":"Row {0}",
+ "Показать ещё":"Show more",
+ "Первые байты файла":"First bytes",
+ "Сигнатура":"File signature",
+ "Не распознана":"Unknown",
+ "Байт: {0}":"Bytes: {0}",
+ "Результат по адресам":"Results by address",
+ "Файл сохранён":"File saved",
+ "Файл извлечён, но сейчас недоступен":"File was extracted but is now unavailable",
+ "Файл недоступен":"File unavailable",
+ "Данные по адресу не найдены":"No data found at this address",
+ "Ошибка чтения по адресу":"Could not read this address",
+ "Ошибка извлечения":"Extraction failed",
+ "Ошибка запуска · см. журнал":"Run failed · see log",
+ "При чтении одного из кэшей возникла ошибка.":"One of the caches could not be read.",
+ "Адреса файла":"File addresses",
+ "Тип адреса":"Address type",
+ "Отменён":"Cancelled",
+ "Прерван":"Interrupted",
+ "Индексация результатов":"Indexing results",
  'Папки не добавлены':'No directories added',
  'Выберите папку с данными ОС, если она нужна для вашего образа.':'Choose an OS analysis data directory if your image requires one.',
  'Выберите папку с дополнительными плагинами.':'Choose a directory containing additional plugins.',
@@ -730,6 +755,17 @@ Object.assign(en,{
 
 Object.assign(en,{"Плагин или статус…":"Plugin or status…"});
 
+Object.assign(en,{
+  'Действия с запуском':'Run actions',
+  'Удалить запуск':'Delete run',
+  'Удалить запуск {0}?':'Delete the {0} run?',
+  'Будут удалены результаты, журнал, извлечённые файлы и закладки этого запуска.':'This will delete the results, log, extracted files and bookmarks for this run.',
+  'Запуск удалён.':'Run deleted.',
+  'Запуск удалён. Повторим очистку файлов при следующем открытии приложения.':'Run deleted. File cleanup will retry when the app next opens.',
+  'Запуск ещё выполняется.':'This run is still active',
+  'Результат используется активным конвейером.':'An active pipeline is using this result',
+  'Каталог запуска нельзя безопасно удалить.':'The run output cannot be removed safely',
+});
 Object.assign(sourceRuByEnglish,Object.fromEntries(Object.entries(en).filter(([ru,english])=>ru!==english).map(([ru,english])=>[english,ru])));
 
 export const localizationCatalog=()=>[...new Set([...Object.values(en),...Object.keys(runtimeRu)])].sort();

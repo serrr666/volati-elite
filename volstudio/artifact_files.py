@@ -1,5 +1,7 @@
 """The output directory and its history of completed extraction attempts."""
+import io
 import json
+import os
 import re
 from pathlib import Path
 from stat import S_ISREG
@@ -7,11 +9,42 @@ from stat import S_ISREG
 
 MANIFEST = 'artifact-manifest.jsonl'
 INTERNAL = {
-    MANIFEST, 'result.json', 'result.jsonl', 'engine.log', 'worker-job.json',
+    MANIFEST, 'result.json', 'result.jsonl', 'engine.log', 'worker-job.json', 'dumpfiles-diagnostics.jsonl',
     'pipeline-distinct.sqlite3', 'pipeline-summary.json', 'legacy-result.part',
     'legacy.conf', 'legacy-cache',
 }
 OUTPUT_NAME = re.compile(r'[\w][\w .#()+,=@!$%\[\]{}-]*\.[\w-]+\Z')
+
+
+def tracked_file_handler(handler, manifest, *, direct, discard_abandoned):
+    class TrackedFile(handler):
+        def close(self):
+            if self.closed:
+                return
+            self.flush()
+            size = os.fstat(self.fileno()).st_size if direct else self.getbuffer().nbytes
+            super().close()
+            manifest.write(json.dumps({'name': self.preferred_filename, 'size': size}) + '\n')
+
+    if not discard_abandoned:
+        return TrackedFile
+
+    class DumpFile(TrackedFile):
+        def __del__(self):
+            # DumpFiles explicitly closes successful extractions. IOBase's normal
+            # finalizer calls close() even for the handles the plugin abandoned.
+            if direct:
+                # Volatility's pinned CLI stages direct output in this file.
+                stream = vars(self).get('_file')
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    finally:
+                        Path(self._name).unlink(missing_ok=True)
+            else:
+                io.BytesIO.close(self)
+
+    return DumpFile
 
 
 def public_name(name):

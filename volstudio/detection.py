@@ -13,10 +13,12 @@ def queue(case_id,plugin,purpose):
     if not catalog.get_plugin(plugin, inventory):
         db.execute("UPDATE cases SET detect_status='unknown',detect_message=? WHERE id=?",("Required detection plugin is not installed",case_id))
         return
+    run_id = uuid.uuid4().hex[:16]
     db.execute("""INSERT INTO runs (id,case_id,plugin,params,status,created,engine_version,offline,settings_json,purpose)
                   VALUES (?,?,?,'{}','queued',?,?,?,?,?)""",
-               (uuid.uuid4().hex[:16],case_id,plugin,db.now(),inventory["version"],int(cfg["offline"]),json.dumps(cfg),purpose))
+               (run_id,case_id,plugin,db.now(),inventory["version"],int(cfg["offline"]),json.dumps(cfg),purpose))
     WAKE.set()
+    return run_id
 
 
 def start(case_id, auto=True):
@@ -33,7 +35,7 @@ def start(case_id, auto=True):
         db.execute("UPDATE cases SET detect_status='manual',detect_message=? WHERE id=?",('ОС выбрана аналитиком',case_id))
         return
     db.execute("UPDATE cases SET os='unknown',detected_banner='',detect_status='banners',detect_message='Ищем баннер ядра через Volatility Banners' WHERE id=?",(case_id,))
-    queue(case_id,"banners.Banners","detection-banners")
+    return queue(case_id,"banners.Banners","detection-banners")
 
 
 def windows_banner_from_info(run_id):

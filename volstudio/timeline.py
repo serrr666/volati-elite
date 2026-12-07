@@ -108,7 +108,7 @@ def ensure_index(case_id, run_id=''):
         for run in missing_indexes(c, case_id, run_id):
             migrate_index(c, run)
 
-def page(case_id,offset=0,limit=100,q='',scope='all',run_id=''):
+def page(case_id,offset=0,limit=100,q='',scope='all',run_id='',display=False):
     ensure_index(case_id, run_id)
     where="r.case_id=? AND r.status='completed'"
     args=[case_id]
@@ -140,5 +140,5 @@ def page(case_id,offset=0,limit=100,q='',scope='all',run_id=''):
             records = c.execute('SELECT e.*,d.data FROM (' + page + ') e' + source_join + order,
                                 (*args,limit,offset)).fetchall()
         examined=c.execute("SELECT COALESCE(SUM(row_count),0) FROM runs WHERE case_id=? AND status='completed'",(case_id,)).fetchone()[0]
-    return {'events':[{**dict(r),'data':json.loads(r['data'])} for r in records],
+    return {'events':[{**dict(r),'data':db.row_data(r['data'],display)} for r in records],
             'total':total,'offset':offset,'limit':limit,'examined_rows':examined,'limited':False}

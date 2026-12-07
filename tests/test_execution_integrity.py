@@ -1,10 +1,14 @@
 import hashlib
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from fastapi.testclient import TestClient
 
-from volstudio import db, runner, symbol_store
+from volstudio import catalog, db, runner, symbol_store
+from volstudio.app import app
 from volstudio.evidence import evidence_stamp, read_guard
+from volstudio.security import API_TOKEN, TOKEN_HEADER
 
 
 @pytest.fixture
@@ -51,12 +55,33 @@ def test_cancelled_selected_run_cannot_restart(stored_evidence):
     assert run['message'] == 'Cancelled by analyst' and run['started'] is None
 
 
+@pytest.mark.parametrize(('plugin', 'purpose'), [
+    ('banners.Banners', 'detection-banners'),
+    ('windows.info.Info', 'detection-windows'),
+])
+def test_retry_detection_restarts_identification_once(stored_evidence, monkeypatch, plugin, purpose):
+    monkeypatch.setattr(catalog, 'CATALOG', {'plugins':[{'id':'banners.Banners','args':[]}], 'version':'test'})
+    db.execute("UPDATE cases SET detect_status='cancelled' WHERE id='evidence'")
+    db.execute("""INSERT INTO runs(id,case_id,plugin,params,status,created,purpose)
+                  VALUES('old','evidence',?,'{}','cancelled',?,?)""", (plugin, db.now(), purpose))
+    client = TestClient(app, headers={TOKEN_HEADER:API_TOKEN})
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        attempts = [threads.submit(client.post, '/api/runs/old/retry') for _ in range(2)]
+    responses = sorted((attempt.result() for attempt in attempts), key=lambda response: response.status_code)
+    assert [response.status_code for response in responses] == [201, 409]
+    job = responses[0].json()
+    assert (job['purpose'], job['plugin'], job['status']) == ('detection-banners', 'banners.Banners', 'queued')
+    assert db.one("SELECT detect_status FROM cases WHERE id='evidence'")['detect_status'] == 'banners'
+    assert db.one("SELECT status FROM runs WHERE id='old'")['status'] == 'cancelled'
+    assert client.post('/api/cases/evidence/detect').status_code == 409
+
+
 @pytest.mark.parametrize('closing', [False, True])
 def test_terminal_state_survives_symbol_preparation(stored_evidence, monkeypatch, closing):
     selected = queue_run()
     queue_run(id='next')
 
-    def prepare(_paths, progress, stopped):
+    def prepare(_paths, progress, stopped, *, warn):
         assert not stopped()
         if closing:
             runner.shutdown()

@@ -34,7 +34,32 @@ def foreign_icu(entry):
             and not Path(entry[1]).resolve().is_relative_to(qt_root))
 # Also sanitize an Analysis restored from a build cache made with an older PATH.
 a.binaries=[entry for entry in a.binaries if not foreign_icu(entry)]
+# Qt's hooks collect the installed QML component tree. The window uses
+# Qt Widgets and WebEngineWidgets; no QML document is loaded by Studio.
+# Retain the root Qt libraries, WebEngine resources and native translations.
+def desktop_resource(entry):
+    destination=Path(entry[0]).as_posix().lower()
+    return (not destination.startswith('pyside6/qml/')
+            and destination != 'pyside6/resources/qtwebengine_devtools_resources.debug.pak')
+
+a.binaries=[entry for entry in a.binaries if desktop_resource(entry)]
+a.datas=[entry for entry in a.datas if desktop_resource(entry)]
 pyz=PYZ(a.pure)
 exe=EXE(pyz,a.scripts,a.binaries,a.datas,[],name='VolatiElite',debug=False,bootloader_ignore_signals=False,
         strip=False,upx=False,console=False,disable_windowed_traceback=False,
         icon=str(root/'assets'/'app.ico'),version=str(root/'version_info.txt'))
+
+# Vite replaces hashed assets on each build. Catch a changed bundle or a stale
+# collection cache before the executable can be handed to an analyst.
+from PyInstaller.archive.readers import CArchiveReader
+
+archive = CArchiveReader(exe.name)
+packed_ui = {name.replace('\\', '/'): name for name in archive.toc
+             if name.replace('\\', '/').startswith('frontend/dist/')}
+built_ui = {file.relative_to(root).as_posix(): file for file in
+            (root / 'frontend' / 'dist').rglob('*') if file.is_file()}
+if 'frontend/dist/index.html' not in built_ui or packed_ui.keys() != built_ui.keys():
+    raise RuntimeError('Packaged interface files differ from frontend/dist. Finish the UI build and rebuild the EXE.')
+for name, file in built_ui.items():
+    if archive.extract(packed_ui[name]) != file.read_bytes():
+        raise RuntimeError(f'Packaged interface differs from the built file: {name}')

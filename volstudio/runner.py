@@ -20,6 +20,7 @@ from . import __version__, catalog, db, demo
 from .evidence import evidence_hash, evidence_stamp, matches_case, read_guard, still_current, verified_stamp
 
 PROCESSES = {}
+EXECUTING = set()
 STOP = threading.Event()
 WAKE = threading.Event()
 PROCESS_LOCK = threading.Lock()
@@ -64,8 +65,10 @@ def hash_case(case_id):
                           size=?,mtime_ns=?,file_fingerprint=? WHERE id=?""",
                        (digest,size,modified,fingerprint,case_id))
     except Exception as exc:
-        db.execute("UPDATE cases SET hash_status='failed',hash_error=?,detect_status='unknown',detect_message=? WHERE id=?", (str(exc),"Не удалось прочитать и проверить исходный образ",case_id))
-        db.execute("UPDATE runs SET status='failed',finished=?,error='Image could not be hashed',message='Evidence verification failed' WHERE case_id=? AND status='queued'", (db.now(),case_id))
+        with db.connection() as connection:
+            connection.execute("UPDATE cases SET hash_status='failed',hash_error=?,detect_status='unknown',detect_message=? WHERE id=?", (str(exc),"Не удалось прочитать и проверить исходный образ",case_id))
+            connection.execute("""UPDATE runs SET status='failed',finished=?,error='Image could not be hashed',message='Evidence verification failed'
+                WHERE case_id=? AND status='queued' AND NOT (purpose IS 'pipeline' AND json_extract(params,'$.source') IS 'results')""", (db.now(),case_id))
     WAKE.set()
 
 
@@ -177,6 +180,7 @@ def execute(run):
         if STOP.is_set() or not state or state["status"] != "queued":
             return
         db.update_run(run_id, started=db.now(), status="running", progress=0, message="Preparing analysis")
+        EXECUTING.add(run_id)
     sources = ExitStack()
     try:
         case = db.one("SELECT * FROM cases WHERE id=?", (run["case_id"],))
@@ -188,6 +192,7 @@ def execute(run):
         result_path = outdir / ("result.json" if case["kind"]=="demo" and not pipeline else "result.jsonl")
         log_path = outdir / "engine.log"
         cfg = json.loads(run["settings_json"])
+        warnings = []
         update_active_run(run_id, **runtime_provenance())
         input_sha256 = case["sha256"]
         if pipeline and params["source"] == "results":
@@ -210,7 +215,7 @@ def execute(run):
             update_active_run(run_id, message='Preparing OS analysis data')
             cfg = {**cfg,'symbol_dirs':prepare(cfg.get('symbol_dirs',[]),
                 lambda message: update_active_run(run_id, message=message),
-                lambda: not active_run(run_id))}
+                lambda: not active_run(run_id), warn=warnings.append)}
         cmd = command_for(case, run["plugin"], params, outdir, cfg) if not pipeline else ["studio-pipeline", json.dumps(params)]
         equivalent = ['vol',*cmd[4:]] if not pipeline else cmd
         if not pipeline:
@@ -236,6 +241,8 @@ def execute(run):
         else:
             job_path = outdir / "worker-job.json"
             job = {"stdout":str(result_path), "stderr":str(log_path), "args":cmd[4:]}
+            if warnings:
+                job["warnings"] = warnings
             if pipeline:
                 job.update(config=params, image=case["path"], database=str(db.DATA/"studio.sqlite3"), summary=str(outdir/"pipeline-summary.json"))
             job_path.write_text(json.dumps(job),encoding="utf-8")
@@ -312,11 +319,16 @@ def execute(run):
                     from .detection import after_run
                     after_run(run,success=False)
     finally:
-        sources.close()
-        with PROCESS_LOCK:
-            proc = PROCESSES.pop(run_id, None)
-            if proc and proc.poll() is None:
-                kill_tree(proc)
+        try:
+            sources.close()
+        finally:
+            with PROCESS_LOCK:
+                try:
+                    proc = PROCESSES.pop(run_id, None)
+                    if proc and proc.poll() is None:
+                        kill_tree(proc)
+                finally:
+                    EXECUTING.discard(run_id)
 
 
 def worker():

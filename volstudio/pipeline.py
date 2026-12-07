@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import time
 import traceback
+from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -126,6 +127,8 @@ class StringStream:
                 yield self.row(remainder, base+start+cursor, continued)
         if self.width == 2 and data and not eof and not held:
             self.pending = data[-1:]
+            if len(data) < self.width:
+                self.continued = previous_continued
 
     def row(self, raw, offset, fragment):
         self.scanned_rows+=1
@@ -195,7 +198,10 @@ class UnicodeStringStream:
             elif remainder and (continued or len(text)>=self.minimum):
                 yield self.row(remainder,offset,continued)
             byte_cursor+=len(text.encode('utf-16le'));char_cursor=end
-        if not held and not eof:self.pending=tail
+        if not held and not eof:
+            self.pending = tail
+            if not decoded:
+                self.continued = previous
 
     @staticmethod
     def row(text,offset,fragment):
@@ -236,15 +242,20 @@ def image_rows(path, config, progress, counters=None):
 
 def result_rows(database, run_id, progress):
     uri = Path(database).resolve().as_uri() + "?mode=ro"
-    with sqlite3.connect(uri, uri=True) as connection:
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        connection.execute("BEGIN")
         total = connection.execute("SELECT COUNT(*) FROM result_rows WHERE run_id=?", (run_id,)).fetchone()[0]
-        for count, (idx, data) in enumerate(connection.execute("SELECT idx,data FROM result_rows WHERE run_id=? ORDER BY idx", (run_id,)), 1):
-            row = json.loads(data)
-            row.update(_source_run=run_id, _source_row=idx)
-            yield row
-            if count % 1000 == 0:
-                progress(count, total)
-        progress(total, total)
+        records = connection.execute("SELECT idx,data FROM result_rows WHERE run_id=? ORDER BY idx", (run_id,))
+        count = 0
+        try:
+            for count, (idx, data) in enumerate(records, 1):
+                row = json.loads(data)
+                row.update(_source_run=run_id, _source_row=idx)
+                yield row
+                if count % 1000 == 0:
+                    progress(count, total)
+        finally:
+            progress(count, total)
 
 
 def text(value):
@@ -286,8 +297,11 @@ def apply_steps(row, steps, distinct):
             parts = text(row.get(step.field)).split(step.delimiter or None, 199)
             row = {**row, **{f"Field{i}": part for i, part in enumerate(parts, 1)}}
         elif step.op == "unique":
-            fields = step.fields or sorted(k for k in row if not k.startswith("_source_"))
-            digest = hashlib.sha256(json.dumps([row.get(k) for k in fields], sort_keys=True, ensure_ascii=False).encode()).digest()
+            if step.fields:
+                identity = [row.get(k) for k in step.fields]
+            else:
+                identity = {k: v for k, v in row.items() if not k.startswith("_source_")}
+            digest = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).digest()
             if not distinct.execute("INSERT OR IGNORE INTO seen VALUES (?,?)", (index, digest)).rowcount:
                 return None
     return {**row, **provenance}

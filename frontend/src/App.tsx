@@ -1,5 +1,6 @@
 import {NotebookEditor,QuickNotebook,ObservationNote,investigationNotes} from './NotebookEditor';
-import {FileScanPivot, RunArtifacts, type ExtractedFile} from './ResultActions';
+import {CaseResultSearch} from "./CaseResultSearch";
+import {DumpFileOutcomes, FileScanPivot, RunArtifacts, type ExtractedFile} from './ResultActions';
 import {SourceActions} from './SourceActions';
 import {copyCsv} from './csvClipboard';
 import {ColumnFilter,filterArgument,type ColumnFilters} from './ColumnFilter';
@@ -13,7 +14,7 @@ import {HelpDialog} from './HelpDialog';
 import type {Language} from './languages';
 import {reusableRun} from './overviewRun';
 import {SettingsPage,type SettingsSection} from './SettingsPage';
-import {ResultContextMenu,type ContextTarget} from './ResultContextMenu';
+import {ContextMenu,ResultContextMenu,type ContextTarget,type MenuAnchor} from './ResultContextMenu';
 import {Popover} from './Popover';
 import {visibleSnapshot,pageSummary} from './resultSnapshot';
 import type {TableSnapshot} from './resultSnapshot';
@@ -36,7 +37,7 @@ import {flushSync} from 'react-dom';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Activity, ArrowRight, ArrowUpRight, BookMarked, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clock3, Command, Copy, Cpu, Download, FileSearch, FileText, Filter, FolderOpen, Globe, HardDrive, Hash, HelpCircle, Layers, LayoutDashboard, LayoutGrid, List, Loader2, Network, Play, Plus, PlugZap, RefreshCw, Search, Settings as SettingsIcon, ShieldCheck, SlidersHorizontal, Sparkles, Square, Star, Terminal, Trash2, X } from 'lucide-react';
-import { api, post, bytes, elapsed, short, time, value } from './api';
+import { ApiError, api, post, bytes, elapsed, short, time, value } from './api';
 import { categories, explain, pick, steps } from './guides';
 import type { Bookmark, Case, Health, OS, Plugin, ResultRow, Run, Settings, View } from './types';
 const navigation = [{ id: 'overview', label: 'Обзор кейса', icon: LayoutDashboard }, { id: 'plugins', label: 'Каталог плагинов', icon: PlugZap }, { id: 'pipeline', label: 'Конвейеры', icon: Filter }, { id: 'results', label: 'Результаты', icon: Layers }, { id: 'bookmarks', label: 'Закладки и заметки', icon: BookMarked }, { id: 'timeline', label: 'Временная шкала', icon: Clock3 }] as const;
@@ -44,6 +45,7 @@ const statuses: Record<string, string> = translated({ queued: 'В очереди
 const osLabel: Record<string, string> = translated({ windows: 'Windows', linux: 'Linux', mac: 'macOS', unknown: 'ОС не выбрана', generic: 'Общие' });
 const busy = (r: Run) => ['queued', 'running', 'indexing'].includes(r.status);
 const noRuns: Run[] = [], noBookmarks: Bookmark[] = [];
+type FocusRow = {runId:string;index:number};
 const iconFor = (group: string) => group === 'network' ? Network : group === 'malware' ? FileSearch : group === 'process' ? Cpu : group === 'files' ? FolderOpen : group === 'timeline' ? Clock3 : group === 'kernel' ? Layers : FileSearch;
 declare global {
     interface Window {
@@ -120,7 +122,12 @@ export default function App() {
     function changeLanguage(next:Language){setLanguage(next);setUILanguage(next)}
     const [pipelineDraft,setPipelineDraft]=useState<Run|null>(null);
     const [pipelineEdit,setPipelineEdit]=useState(false);
-    const [focusRow,setFocusRow]=useState<{runId:string;index:number}|null>(null);
+    const caseSearchQueries = useRef(new Map<string,string>());
+    const [focusRow,setFocusRow]=useState<FocusRow|null>(null);
+    const finishFocusRow=useCallback((handled:FocusRow)=>setFocusRow(pending=>pending===handled?null:pending),[]);
+    useEffect(() => {
+        if (view !== 'results' || (focusRow && focusRow.runId !== selectedRun)) setFocusRow(null);
+    }, [view, selectedRun, focusRow]);
     const [hideTip,setHideTip]=useState(document.documentElement.dataset.hideTip==='true'),[tipVisible,setTipVisible]=useState(document.documentElement.dataset.hideTip!=='true'),[tipPrompt,setTipPrompt]=useState(false);
     const themeTransition=useRef<{skipTransition:()=>void}|null>(null);
     function switchTheme(){
@@ -145,12 +152,21 @@ export default function App() {
     const failure = useCallback((e: unknown) => notify(e instanceof Error ? e.message : String(e)), [notify]);
     const reloadCases = useCallback(async () => {const sequence=++caseListSequence.current.requested;const list=await api<Case[]>('/cases');if(sequence>caseListSequence.current.applied){caseListSequence.current.applied=sequence;setCases(old=>JSON.stringify(old)===JSON.stringify(list)?old:list)}return list},[]);
     const reloadRuns = useCallback(() => !caseId?Promise.resolve():caseReads.current.load(caseId,
-        signal=>Promise.all([api<Run[]>(`/cases/${caseId}/runs`,{signal}),api<Bookmark[]>(`/cases/${caseId}/bookmarks`,{signal})]),
+        signal=>Promise.all([api<Run[]>(`/cases/${caseId}/runs`,{signal}),api<Bookmark[]>(`/cases/${caseId}/bookmarks?display=true`,{signal})]),
         ([jobs,marks])=>{setCaseData(old=>old.id===caseId&&JSON.stringify(old.runs)===JSON.stringify(jobs)&&JSON.stringify(old.bookmarks)===JSON.stringify(marks)?old:{id:caseId,runs:jobs,bookmarks:marks});setSelectedRun(id=>id||jobs[0]?.id||'')},failure),[caseId,failure]);
     useEffect(()=>{const next=pendingCase.current?.id===caseId?pendingCase.current:null;pendingCase.current=null;setSelectedRun(next?.runId??'');setView(next?.view??'overview');setPlugin(null);setParams({});setPipelineDraft(null);setFocusRow(null);setQueueOpen(false)},[caseId]);
-    function openSavedCase(id:string,nextView:View='overview',runId?:string){if(id===caseId){setView(nextView);setSelectedRun(runId??'')}else{pendingCase.current={id,view:nextView,runId};setCaseId(id)}setCaseMenu(false)}
-    async function closeCase(id:string){try{await investigationNotes.flushAll();await noteDrafts.flushAll();await workspaceDrafts.flushAll();setWorkspace(state=>closeWorkspaceCase(state,id));}catch(e){failure(e)}}
-    async function closeAllCases(){try{await investigationNotes.flushAll();await noteDrafts.flushAll();await workspaceDrafts.flushAll();pendingCase.current=null;setWorkspace({activeId:'',openIds:[]});setCaseMenu(false);setView('overview')}catch(e){failure(e)}}
+    function openSavedCase(id:string,nextView?:View,runId?:string){
+        if(id===caseId){
+            if(nextView) setView(nextView);
+            if(runId) setSelectedRun(runId);
+        }else{
+            pendingCase.current={id,view:nextView??'overview',runId};
+            setCaseId(id);
+        }
+        setCaseMenu(false);
+    }
+    async function closeCase(id:string){try{await investigationNotes.flushAll();await noteDrafts.flushAll();await workspaceDrafts.flushAll();caseSearchQueries.current.delete(id);setWorkspace(state=>closeWorkspaceCase(state,id));}catch(e){failure(e)}}
+    async function closeAllCases(){try{await investigationNotes.flushAll();await noteDrafts.flushAll();await workspaceDrafts.flushAll();pendingCase.current=null;caseSearchQueries.current.clear();setWorkspace({activeId:'',openIds:[]});setCaseMenu(false);setView('overview')}catch(e){failure(e)}}
     const startup=useResource(async()=>{
         const [h,p,list,pref]=await Promise.all([api<Health>('/health'),api<{plugins:Plugin[]}>('/plugins'),api<Case[]>('/cases'),api<{language:Language;theme:string;last_case:string;hide_tip:boolean;open_cases:string[];hidden_recent_cases?:string[];favorite_plugins?:string[];hide_overview_suggestions?:boolean}>('/preferences')]);
         return {h,p,list,pref};
@@ -261,6 +277,26 @@ export default function App() {
         failure(e);
     } }
     function openResult(id: string,index?:number) { setFocusRow(index===undefined?null:{runId:id,index});setSelectedRun(id); setView('results'); }
+    async function removeRun(run: Run) {
+        let cleanupPending = false;
+        try {
+            const response = await api<{cleanup_pending:boolean}>(`/runs/${encodeURIComponent(run.id)}`, {method:'DELETE'});
+            cleanupPending = response.cleanup_pending;
+        } catch (error) {
+            if (!(error instanceof ApiError) || error.status !== 404) throw error;
+        }
+        if (caseReads.current.matches(run.case_id)) {
+            caseReads.current.invalidate();
+            setCaseData(old => old.id !== run.case_id ? old : {
+                ...old, runs:old.runs.filter(item => item.id !== run.id),
+                bookmarks:old.bookmarks.filter(item => item.run_id !== run.id),
+            });
+            setSelectedRun(id => id === run.id ? '' : id);
+            setFocusRow(row => row?.runId === run.id ? null : row);
+        }
+        notify(cleanupPending ? 'Запуск удалён. Повторим очистку файлов при следующем открытии приложения.' : 'Запуск удалён.');
+        void Promise.all([reloadRuns(), reloadWorkspace()]);
+    }
     const inProgress = activity?.active??runs.filter(busy);
     const resultCount = active ? runs.filter(run => run.status === 'completed').length : activity?.completed_runs ?? 0;
     const viewLabel=(id:View)=>!active&&id==='overview'?'Начало':!active&&id==='bookmarks'?'Общие заметки':!active&&id==='timeline'?'История работы':navigation.find(n=>n.id===id)?.label??'';
@@ -302,7 +338,10 @@ export default function App() {
        <div className="overview-lower"><section className="panel recent-panel"><div className="panel-heading"><h2><Activity size={17}/>{tr("Последние запуски")}</h2><button className="text-button" onClick={() => setView('results')}>{tr("Все результаты")}<ArrowRight size={14}/></button></div>{runs.length ? <><div className="mini-table-head"><span>{tr("ПЛАГИН")}</span><span>{tr("СТАТУС")}</span><span>{tr("СТРОКИ")}</span></div>{runs.slice(0, 5).map(r => <button className="run-row" onClick={() => openResult(r.id)} key={r.id}><span className="run-plugin"><span className="run-icon"><Terminal size={14}/></span><span><strong>{r.plugin.split('.').at(-1)}</strong><small>{short(r.plugin, 38)}</small></span></span><Status status={r.status}/><span className="row-count">{r.status === 'completed' ? r.row_count : '—'}<ChevronRight size={14}/></span></button>)}</> : <Empty title={tr("Запуски появятся здесь")} text={tr("Выберите процессы, соединения, командные строки или другой плагин.")}/>}</section></div>
 </> :
                         view === 'pipeline' ? <PipelineWorkbench key={active.id+(pipelineDraft?.id??'')+String(pipelineEdit)} initial={pipelineDraft} edit={pipelineEdit} active={active} runs={runs} failure={failure} queued={r=>{reloadRuns().catch(failure);openResult(r.id)}}/> :
-                        view === 'results' ? <Results openSettings={openAnalysisSettings} historyScroll={runHistoryScroll.current} historyFilters={runHistoryFilters.current} choosePlugin={()=>setView('plugins')} key={active.id+":"+(current?.id??"none")} focusRow={focusRow} pipelineFor={(r,edit=false)=>{setPipelineDraft(r);setPipelineEdit(edit);setView('pipeline')}} active={active} runs={runs} current={current} plugins={plugins} bookmarks={bookmarks} select={setSelectedRun} openPlugin={openPlugin} cancel={cancel} retry={retry} refreshBookmarks={reloadRuns} notify={notify} failure={failure}/> :
+                        view === 'results' ? <>
+                            <CaseResultsHeader key={active.id} caseId={active.id} searchQueries={caseSearchQueries.current} openResult={openResult} choosePlugin={()=>setView('plugins')}/>
+                            <Results openSettings={openAnalysisSettings} historyScroll={runHistoryScroll.current} historyFilters={runHistoryFilters.current} key={active.id+":"+(current?.id??"none")} focusRow={focusRow} finishFocusRow={finishFocusRow} pipelineFor={(r,edit=false)=>{setPipelineDraft(r);setPipelineEdit(edit);setView('pipeline')}} active={active} runs={runs} current={current} plugins={plugins} bookmarks={bookmarks} select={setSelectedRun} openPlugin={openPlugin} cancel={cancel} retry={retry} removeRun={removeRun} refreshBookmarks={reloadRuns} notify={notify} failure={failure}/>
+                        </> :
                             view === 'bookmarks' ? <BookmarksView key={active.id} active={active} bookmarks={bookmarks} openResult={openResult} reload={reloadRuns} notify={notify} failure={failure} reloadCases={reloadCases}/> :
                                 <TimelineView key={active.id} active={active} runs={runs} openResult={openResult} failure={failure}/>}
     </main><footer className="statusbar"><span><span className="live-dot"/>{tr('ЛОКАЛЬНОЕ ПРОСТРАНСТВО')}<span className="status-sep">/</span>{active ? osLabel[active.os] : tr("Нет открытого кейса")}</span><span>{inProgress.length > 0 ? <button onClick={() => setQueueOpen(!queueOpen)}><Loader2 size={12} className="spin"/>{tr("Активных запусков: {0}",inProgress.length)}</button> : view==='results'&&current?.status==='failed' ? <span className="footer-run-error">{tr("Запуск не завершён")}</span> : <><Check size={12}/>{tr("Готово")}</>}</span></footer>
@@ -438,13 +477,36 @@ type SharedProps = {
     runs: Run[];
     failure: (e: unknown) => void;
 };
-function Results({ openSettings, historyScroll,historyFilters, choosePlugin, focusRow,pipelineFor, active, runs, current, plugins, bookmarks, select, openPlugin, cancel, retry, refreshBookmarks, notify, failure }: SharedProps & {
+type RunMenu = MenuAnchor & {run:Run};
+
+function CaseResultsHeader({caseId, searchQueries, openResult, choosePlugin}: {
+    caseId:string;
+    searchQueries:Map<string,string>;
+    openResult:(id:string,index:number)=>void;
+    choosePlugin:()=>void;
+}) {
+    const [searchOpen,setSearchOpen] = useState(false);
+    return <>
+        <div className="page-heading">
+            <div><h1>{tr("Результаты анализа")}<span>.</span></h1><p>{tr("Фильтруйте результаты, исследуйте контекст и сохраняйте наблюдения.")}</p></div>
+            <div className="case-result-actions">
+                <button className="button secondary" aria-haspopup="dialog" onClick={()=>setSearchOpen(true)}><Search size={16}/>{tr('Поиск по результатам кейса')}</button>
+                <button className="button secondary" onClick={choosePlugin}><Plus size={16}/>{tr("Новый запуск")}</button>
+            </div>
+        </div>
+        {searchOpen && <CaseResultSearch caseId={caseId} initialQuery={searchQueries.get(caseId)??''}
+            rememberQuery={query=>searchQueries.set(caseId,query)} close={()=>setSearchOpen(false)}
+            openRow={(runId,index)=>{setSearchOpen(false);openResult(runId,index)}}/>}
+    </>;
+}
+
+function Results({ openSettings, historyScroll,historyFilters, focusRow,finishFocusRow,pipelineFor, active, runs, current, plugins, bookmarks, select, openPlugin, cancel, retry, removeRun, refreshBookmarks, notify, failure }: SharedProps & {
     openSettings:()=>void;
     historyScroll:Map<string,number>;
     historyFilters:Map<string,string>;
-    choosePlugin:()=>void;
     pipelineFor:(r:Run,edit?:boolean)=>void;
-    focusRow:{runId:string;index:number}|null;
+    focusRow:FocusRow|null;
+    finishFocusRow:(handled:FocusRow)=>void;
     current?: Run;
     plugins: Plugin[];
     bookmarks: Bookmark[];
@@ -452,6 +514,7 @@ function Results({ openSettings, historyScroll,historyFilters, choosePlugin, foc
     openPlugin: (p: Plugin, v?: Record<string, unknown>) => void;
     cancel: (r: Run) => void;
     retry: (r: Run) => Promise<void>;
+    removeRun: (r: Run) => Promise<void>;
     refreshBookmarks: () => Promise<void>;
     notify: (s: string) => void;
 }) {
@@ -460,9 +523,11 @@ function Results({ openSettings, historyScroll,historyFilters, choosePlugin, foc
     const [artifactError, setArtifactError] = useState('');
     const [artifactAttempt, setArtifactAttempt] = useState(0);
     const memmap = current?.plugin === WINDOWS_MEMMAP;
+    const addressDump = current?.plugin === 'windows.dumpfiles.DumpFiles'
+        && [current.params.physaddr,current.params.virtaddr].some(value=>Array.isArray(value) && value.length>0);
     const completed = current?.status === 'completed';
     const mapOnly = memmap && current.params.dump !== true;
-    const tab = selectedTab ?? (completed && memmap && !mapOnly ? 'artifacts' : 'table');
+    const tab = selectedTab ?? (addressDump || (completed && memmap && !mapOnly) ? 'artifacts' : 'table');
     const [searchInput,setSearchInput]=useState(''),[valueColumn,setValueColumn]=useState<string|null>(null),[columnFilters,setColumnFilters]=useState<ColumnFilters>({});
     const filterArgs=filterArgument(columnFilters);
     const [copyingCsv, setCopyingCsv] = useState(false);
@@ -499,6 +564,28 @@ function Results({ openSettings, historyScroll,historyFilters, choosePlugin, foc
     const markedRows=useMemo(()=>new Set([...savedRows,...bookmarks.filter(b=>b.run_id===current?.id).map(b=>b.row_idx)]),[savedRows,bookmarks,current?.id]);
     const historyNode=useRef<HTMLElement|null>(null);
     const [historyQuery,setHistoryQuery]=useState(()=>historyFilters.get(active.id)??'');
+    const [runMenu,setRunMenu]=useState<RunMenu|null>(null);
+    const [runToDelete,setRunToDelete]=useState<Run|null>(null);
+    const [deleting,setDeleting]=useState(false);
+    const [deleteError,setDeleteError]=useState('');
+    const closeRunMenu=useCallback(()=>setRunMenu(null),[]);
+    function showRunMenu(run:Run, element:HTMLButtonElement, x:number, y:number) {
+        setContext(null);
+        setRunMenu({run,restore:element,x,y});
+    }
+    async function confirmRunDeletion() {
+        if (!runToDelete || deleting) return;
+        setDeleting(true);
+        setDeleteError('');
+        try {
+            await removeRun(runToDelete);
+            setRunToDelete(null);
+        } catch (error) {
+            setDeleteError(error instanceof Error ? error.message : String(error));
+        } finally {
+            setDeleting(false);
+        }
+    }
     const visibleRuns=runs.filter(run=>matchesRunHistory(run,historyQuery,statuses[run.status]??run.status));
     function filterHistory(query:string){setHistoryQuery(query);historyFilters.set(active.id,query);if(historyFilters.size>100)historyFilters.delete(historyFilters.keys().next().value!);historyScroll.set(active.id,0);if(historyNode.current)historyNode.current.scrollTop=0}
     useLayoutEffect(()=>{if(historyNode.current)historyNode.current.scrollTop=historyScroll.get(active.id)??0},[active.id,historyScroll]);
@@ -515,23 +602,11 @@ function Results({ openSettings, historyScroll,historyFilters, choosePlugin, foc
     const exportReady=completed&&searchInput===query&&(tab!=='table'||ready);
     const inspectorRef=useRef<HTMLElement|null>(null);
     const observationText=useRef('');
-    useEffect(()=>{
-        if(!row||!inspectorRef.current)return;
-        const previous=document.activeElement as HTMLElement|null,dialog=inspectorRef.current;
-        const controls=()=>Array.from(dialog.querySelectorAll<HTMLElement>('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]')).filter(el=>el.getClientRects().length>0);
-        controls()[0]?.focus();
-        const trap=(event:KeyboardEvent)=>{if(event.key!=='Tab')return;const items=controls(),first=items[0],last=items.at(-1);if(!first||!last)return;
-            if(!dialog.contains(document.activeElement)){event.preventDefault();first.focus()}
-            else if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus()}
-            else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus()}};
-        dialog.addEventListener('keydown',trap);
-        return()=>{dialog.removeEventListener('keydown',trap);if(previous?.isConnected)previous.focus()};
-    },[!!row]);
-    useEffect(()=>{if(!row)return;const close=(e:KeyboardEvent)=>{if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();setRow(null)}};window.addEventListener('keydown',close,true);return()=>window.removeEventListener('keydown',close,true)},[row]);
+    useDialogFocus(inspectorRef,()=>setRow(null),!!row && !!current);
     useEffect(()=>{
         if(!current||tab!=='table')return;
         const controller=new AbortController();
-        api<{rows:ResultRow[];columns:string[];total:number}>(`/runs/${current.id}/rows?offset=${page*100}&q=${encodeURIComponent(query)}&sort=${encodeURIComponent(sort)}&direction=${direction}&filters=${filterArgs}`,{signal:controller.signal}).then(data=>{
+        api<{rows:ResultRow[];columns:string[];total:number}>(`/runs/${current.id}/rows?display=true&offset=${page*100}&q=${encodeURIComponent(query)}&sort=${encodeURIComponent(sort)}&direction=${direction}&filters=${filterArgs}`,{signal:controller.signal}).then(data=>{
             if(controller.signal.aborted)return;
             if(page>0&&page*100>=data.total){setPage(Math.max(0,Math.ceil(data.total/100)-1));return}
             setTable({key:requestKey,...data});setTableError(null);
@@ -555,7 +630,18 @@ function Results({ openSettings, historyScroll,historyFilters, choosePlugin, foc
             .catch(error => { if (!controller.signal.aborted) setArtifactError(error instanceof Error ? error.message : String(error)); });
         return () => controller.abort();
     }, [current?.id, current?.status, tab, artifactAttempt]);
-    useEffect(()=>{let alive=true;if(!focusRow||focusRow.runId!==current?.id)return;setTab('table');setQuery('');setSearchInput('');setColumnFilters({});setSort('');setPage(Math.floor(focusRow.index/100));api<ResultRow>(`/runs/${focusRow.runId}/rows/${focusRow.index}`).then(r=>{if(alive){setRow(r);setNote(observationText.current=bookmarks.find(b=>b.run_id===focusRow.runId&&b.row_idx===r.index)?.note||'')}}).catch(e=>{if(alive)failure(e)});return()=>{alive=false}},[focusRow,current?.id,failure]);
+    useEffect(()=>{
+        if(!focusRow||focusRow.runId!==current?.id)return;
+        const controller=new AbortController();
+        setTab('table');setQuery('');setSearchInput('');setColumnFilters({});setSort('');setPage(Math.floor(focusRow.index/100));
+        api<ResultRow>(`/runs/${focusRow.runId}/rows/${focusRow.index}?display=true`,{signal:controller.signal}).then(result=>{
+            if(controller.signal.aborted)return;
+            setRow(result);
+            setNote(observationText.current=bookmarks.find(b=>b.run_id===focusRow.runId&&b.row_idx===result.index)?.note||'');
+        }).catch(error=>{if(!controller.signal.aborted)failure(error)})
+          .finally(()=>{if(!controller.signal.aborted)finishFocusRow(focusRow)});
+        return()=>controller.abort();
+    },[focusRow,current?.id,bookmarks,failure,finishFocusRow]);
     function inspect(r: ResultRow) { setRow(r); setNote(observationText.current=bookmarks.find(b => b.run_id === current?.id && b.row_idx === r.index)?.note || ''); }
     async function saveRow(r:ResultRow,text?:string){
         if(!current||pendingSaves.current.has(r.index))return;
@@ -588,8 +674,42 @@ function Results({ openSettings, historyScroll,historyFilters, choosePlugin, foc
         setColumnFilters({});
         setPage(0);
     }
-    return <>{current&&valueColumn&&<ColumnFilter key={current.id+valueColumn} runId={current.id} column={valueColumn} query={query} filters={columnFilters} close={()=>setValueColumn(null)} apply={rule=>{setColumnFilters(old=>{const next={...old};if(rule)next[valueColumn]=rule;else delete next[valueColumn];return next});setPage(0)}}/>}<div className="page-heading"><div><h1>{tr("Результаты анализа")}<span>.</span></h1><p>{tr("Фильтруйте результаты, исследуйте контекст и сохраняйте наблюдения.")}</p></div><button className="button secondary" onClick={choosePlugin}><Plus size={16}/>{tr("Новый запуск")}</button></div>
-    <div className="results-layout"><aside className="runs-sidebar" ref={historyNode} onScroll={e=>historyScroll.set(active.id,e.currentTarget.scrollTop)}><div className="runs-sidebar-heading"><strong>{tr("Запуски")}</strong><span>{historyQuery?visibleRuns.length+' / '+runs.length:runs.length}</span></div><label className="history-search"><Search size={13}/><input aria-label={tr('Плагин или статус…')} placeholder={tr('Плагин или статус…')} value={historyQuery} onChange={event=>filterHistory(event.target.value)}/>{historyQuery&&<button aria-label={tr('Очистить поиск')} onClick={()=>filterHistory('')}><X size={12}/></button>}</label>{visibleRuns.map(r => <button key={r.id} className={'run-tab ' + (r.id === current?.id ? 'selected' : '')} onClick={() => select(r.id)}><div><Terminal size={15}/><strong>{r.plugin.split('.').at(-1)}</strong>{r.status === 'completed' ? <CheckCircle2 size={13}/> : busy(r) ? <Loader2 size={13} className="spin"/> : <span className="error-dot"/>}</div><small>{time(r.created)}</small><span>{r.status === 'completed' ? tr("{0} строк \u00B7 {1}", r.row_count.toLocaleString(), elapsed(r)) : statuses[r.status]}</span></button>)}{runs.length>0&&!visibleRuns.length&&<p className="muted no-runs">{tr("Ничего не найдено")}</p>}{!runs.length && <p className="muted no-runs">{tr("Выберите плагин, чтобы начать анализ.")}</p>}</aside><section className="result-panel">{!current ? <Empty title={tr("Готовы к исследованию")} text={tr("Запустите плагин из каталога или рекомендаций на странице обзора.")}/> : <><div className="result-heading"><div><div className="result-title"><h2>{current.plugin.split('.').at(-1)}</h2><Status status={current.status}/></div><code>{current.plugin}</code></div><div className="result-actions">{busy(current) && <IconButton title={tr("Отменить запуск")} onClick={() => cancel(current)}><Square size={15}/></IconButton>}<IconButton title={tr("Повторить запуск")} onClick={() => retry(current)}><RefreshCw size={16}/></IconButton><button className="button secondary compact" disabled={current.status!=='completed'} onClick={()=>pipelineFor(current)}><Filter size={14}/>{tr('Фильтровать результат')}</button>{current.purpose==='pipeline'&&<IconButton title={tr('Редактировать рецепт')} onClick={()=>pipelineFor(current,true)}><SlidersHorizontal size={15}/></IconButton>}<div className="dropdown-wrap"><button className="button secondary compact" disabled={current.status !== 'completed'} aria-haspopup="dialog" aria-expanded={exportMenu} onClick={() => {setColumnMenu(false);setExportMenu(!exportMenu)}}><Download size={14}/>{tr("Экспорт")}<ChevronDown size={12}/></button>{exportMenu && <Popover className="dropdown-menu" label={tr("Экспорт")} dismiss={()=>setExportMenu(false)}>
+    return <>
+    {runMenu && <ContextMenu target={runMenu} close={closeRunMenu} label={tr('Действия с запуском')}>
+        <button type="button" role="menuitem" className="delete-run-action" onClick={() => {
+            setRunMenu(null);
+            runMenu.restore.focus();
+            setDeleteError('');
+            setRunToDelete(runMenu.run);
+        }}><Trash2 size={15}/>{tr('Удалить запуск')}</button>
+    </ContextMenu>}
+    {runToDelete && <Modal title={tr('Удалить запуск {0}?', runToDelete.plugin.split('.').at(-1))}
+        subtitle={time(runToDelete.created)} onClose={() => {if(!deleting)setRunToDelete(null)}}>
+        <div className="delete-run-description">
+            <p>{tr('Будут удалены результаты, журнал, извлечённые файлы и закладки этого запуска.')}</p>
+            {deleteError && <p role="alert">{tr(deleteError)}</p>}
+        </div>
+        <div className="modal-footer">
+            <button type="button" className="button secondary" disabled={deleting} onClick={() => setRunToDelete(null)}>{tr('Отмена')}</button>
+            <button type="button" className="button secondary delete-run-action" disabled={deleting} onClick={() => void confirmRunDeletion()}>
+                {deleting && <Loader2 size={14} className="spin"/>}{tr('Удалить запуск')}
+            </button>
+        </div>
+    </Modal>}
+    {current&&valueColumn&&<ColumnFilter key={current.id+valueColumn} runId={current.id} column={valueColumn} query={query} filters={columnFilters} close={()=>setValueColumn(null)} apply={rule=>{setColumnFilters(old=>{const next={...old};if(rule)next[valueColumn]=rule;else delete next[valueColumn];return next});setPage(0)}}/>}
+    <div className="results-layout"><aside className="runs-sidebar" ref={historyNode} onScroll={e=>historyScroll.set(active.id,e.currentTarget.scrollTop)}><div className="runs-sidebar-heading"><strong>{tr("Запуски")}</strong><span>{historyQuery?visibleRuns.length+' / '+runs.length:runs.length}</span></div><label className="history-search"><Search size={13}/><input aria-label={tr('Плагин или статус…')} placeholder={tr('Плагин или статус…')} value={historyQuery} onChange={event=>filterHistory(event.target.value)}/>{historyQuery&&<button aria-label={tr('Очистить поиск')} onClick={()=>filterHistory('')}><X size={12}/></button>}</label>{visibleRuns.map(r => <button key={r.id} className={'run-tab ' + (r.id === current?.id ? 'selected' : '')} onClick={() => select(r.id)}
+        aria-haspopup={busy(r) ? undefined : 'menu'}
+        onContextMenu={e => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!busy(r)) showRunMenu(r, e.currentTarget, e.clientX, e.clientY);
+        }}
+        onKeyDown={e => {
+            if (busy(r) || (e.key !== 'ContextMenu' && !(e.shiftKey && e.key === 'F10'))) return;
+            e.preventDefault();
+            const bounds = e.currentTarget.getBoundingClientRect();
+            showRunMenu(r, e.currentTarget, bounds.left + 8, bounds.bottom);
+        }}><div><Terminal size={15}/><strong>{r.plugin.split('.').at(-1)}</strong>{r.status === 'completed' ? <CheckCircle2 size={13}/> : busy(r) ? <Loader2 size={13} className="spin"/> : <span className="error-dot"/>}</div><small>{time(r.created)}</small><span>{r.status === 'completed' ? tr("{0} строк \u00B7 {1}", r.row_count.toLocaleString(), elapsed(r)) : statuses[r.status]}</span></button>)}{runs.length>0&&!visibleRuns.length&&<p className="muted no-runs">{tr("Ничего не найдено")}</p>}{!runs.length && <p className="muted no-runs">{tr("Выберите плагин, чтобы начать анализ.")}</p>}</aside><section className="result-panel">{!current ? <Empty title={tr("Готовы к исследованию")} text={tr("Запустите плагин из каталога или рекомендаций на странице обзора.")}/> : <><div className="result-heading"><div><div className="result-title"><h2>{current.plugin.split('.').at(-1)}</h2><Status status={current.status}/></div><code>{current.plugin}</code></div><div className="result-actions">{busy(current) && <IconButton title={tr("Отменить запуск")} onClick={() => cancel(current)}><Square size={15}/></IconButton>}<IconButton title={tr("Повторить запуск")} onClick={() => retry(current)}><RefreshCw size={16}/></IconButton><button className="button secondary compact" disabled={current.status!=='completed'} onClick={()=>pipelineFor(current)}><Filter size={14}/>{tr('Фильтровать результат')}</button>{current.purpose==='pipeline'&&<IconButton title={tr('Редактировать рецепт')} onClick={()=>pipelineFor(current,true)}><SlidersHorizontal size={15}/></IconButton>}<div className="dropdown-wrap"><button className="button secondary compact" disabled={current.status !== 'completed'} aria-haspopup="dialog" aria-expanded={exportMenu} onClick={() => {setColumnMenu(false);setExportMenu(!exportMenu)}}><Download size={14}/>{tr("Экспорт")}<ChevronDown size={12}/></button>{exportMenu && <Popover className="dropdown-menu" label={tr("Экспорт")} dismiss={()=>setExportMenu(false)}>
         {exportReady?<><button type="button" className="copy-csv-action" disabled={copyingCsv} onClick={() => void copyCsvResults()}><Copy size={14}/>{tr(copyingCsv ? 'Подготовка CSV…' : 'Копировать CSV')}</button>
         <a href={exportUrl('csv')} onClick={() => setExportMenu(false)}>{tr(query||filterArgs?'CSV · текущая выборка':'CSV \u00B7 все строки')}</a>
         <a href={exportUrl('json')} onClick={() => setExportMenu(false)}>{tr("JSON · структурированные строки")}</a>
@@ -611,15 +731,16 @@ function Results({ openSettings, historyScroll,historyFilters, choosePlugin, foc
     <div className="result-tabs"><div>{[['table', tr("Таблица")], ['log', tr("Журнал и команда")], ['artifacts', tr("Извлечённые файлы{0}", artifacts?.length ? ' · ' + artifacts.length : '')]].map(([id, label]) => <button key={id} className={tab === id ? 'selected' : ''} onClick={() => setTab(id)}>{label}{id === 'table' && <span>{current.row_count}</span>}</button>)}</div><span>{elapsed(current)}</span></div>
     {tab === 'table' ? <><div className="table-toolbar"><label className="search-input"><Search size={15}/><input placeholder={tr("Поиск по всем строкам\u2026")} value={searchInput} onChange={e => setSearchInput(e.target.value)}/>{searchInput && <button onClick={() => setSearchInput('')} aria-label={tr("Сбросить фильтр")}><X size={13}/></button>}</label><span className="table-count">{fetching ? <Loader2 size={13} className="spin"/> : <Filter size={13}/>} {ready?total.toLocaleString('ru-RU'):'—'} {tr("строк")}</span><div className="dropdown-wrap"><IconButton title={tr("Настроить колонки")} onClick={() => {setExportMenu(false);setColumnMenu(!columnMenu)}}><SlidersHorizontal size={16}/></IconButton>{columnMenu && <Popover className="dropdown-menu columns-menu" label={tr("Настроить колонки")} dismiss={()=>setColumnMenu(false)}>{columns.map(c => <label key={c}><input type="checkbox" checked={!hidden.includes(c)} onChange={() => setHidden(hidden.includes(c) ? hidden.filter(v => v !== c) : [...hidden, c])}/>{c}</label>)}<button className="reset-column-widths" onClick={()=>{columnWidths.reset(current.plugin);setWidthRevision(v=>v+1);setColumnMenu(false)}}>{tr('Сбросить ширину столбцов')}</button></Popover>}</div></div>{Object.keys(columnFilters).length>0&&<div className="active-value-filters">{Object.keys(columnFilters).map(c=><button key={c} onClick={()=>setValueColumn(c)}><Filter size={11}/> {c}</button>)}<button onClick={clearColumnFilters}>{tr('Сбросить фильтры')}</button></div>}<TableScroller>{error?<div className="timeline-feedback"><p role="alert">{tr('Не удалось загрузить результаты')}: {error}</p><button className="button secondary" onClick={()=>setTableAttempt(n=>n+1)}>{tr('Повторить')}</button></div>:columns.length ? <ResizableTable pageKey={requestKey} rowNumberDigits={String(Math.max(1,...rows.map(r=>r.index+1))).length} key={JSON.stringify([current.plugin,visible,widthRevision])} scope={current.plugin} columns={visible} filterColumns={Object.keys(columnFilters)} onFilter={setValueColumn} sort={sort} direction={direction} onSort={sortBy}>{rows.map(r => <tr key={r.index} tabIndex={0} aria-label={tr('Открыть строку {0}',r.index+1)} onKeyDown={e=>{if(e.target===e.currentTarget&&(e.key==='Enter'||e.key===' ')){e.preventDefault();inspect(r)}}} onClick={() => {if(!window.getSelection()?.toString())inspect(r)}} className={row?.index === r.index ? 'selected' : ''}><td className="bookmark-cell"><button aria-label={tr("Сохранить строку")} title={tr("Сохранить строку")} aria-pressed={markedRows.has(r.index)} disabled={savingRows.has(r.index)} className={markedRows.has(r.index)?'bookmarked':''} onClick={e => { e.stopPropagation(); saveRow(r); }}>{savingRows.has(r.index)?<Loader2 size={13} className="spin"/>:markedRows.has(r.index)?<Check size={13}/>:<BookMarked size={13}/>}</button></td><td className="index-cell">{r.index + 1}</td>{visible.map(c => <td key={c} onContextMenu={e=>contextFor(e,r,value(r.data[c]))} title={value(r.data[c])} className={/pid|port|size|thread/i.test(c)?'numeric-cell':/offset|base|addr/i.test(c)?'mono-cell':''} style={c === treeColumn&&r.depth>0 ? {paddingLeft:14+r.depth*18}:undefined}>{current.plugin==='banners.Banners'&&c==='Banner'?<BannerValue raw={r.data[c]}/>:c === 'State' ? <span className={'connection-state ' + (r.data[c] === 'ESTABLISHED' ? 'established' : '')}>{value(r.data[c])}</span> : value(r.data[c])}</td>)}</tr>)}</ResizableTable> : <Empty icon={FileSearch} title={fetching ? tr("Загружаем результаты…") : busy(current) ? tr("Движок работает") : tr("Данных для отображения нет")} text={fetching ? tr("Подготавливаем таблицу.") : busy(current) ? tr("После завершения здесь появится структурированный результат. Прогресс и сообщения доступны в журнале.") : tr("Пустой результат не доказывает отсутствие артефактов. Проверьте статус и журнал запуска.")}/>}</TableScroller>{columns.length > 0 && !rows.length && !fetching && !error && <Empty icon={Search} title={tr("Нет совпадений")} text={tr("Измените фильтр поиска.")}/>}<div className="table-pagination"><span>{!ready?tr(error?'Данные недоступны':'Загружаем результаты…'):total?tr("{0}\u2013{1} из {2}",summary.start,summary.end,total.toLocaleString('ru-RU')):tr("0 строк")}<i>·</i>{tr("100 строк на странице")}</span><PageNavigation page={page} pages={summary.pages} ready={ready} change={setPage}/></div></> :
                 tab === 'log' ? <div className="log-view"><div className="log-label"><Terminal size={14}/>{tr(current.purpose==='pipeline'?'ПАРАМЕТРЫ КОНВЕЙЕРА':"АРГУМЕНТЫ VOLATILITY")}<IconButton title={tr("Скопировать команду")} onClick={() => navigator.clipboard.writeText(logs.command).then(() => notify(tr("Команда скопирована")))}><Copy size={13}/></IconButton></div><pre>{logs.command || tr("Команда появится при начале запуска.")}</pre>{logs.worker_command&&<details className="worker-command"><summary>{tr("Фактический запуск Studio")}</summary><div className="log-label"><span>PowerShell</span><IconButton title={tr("Скопировать команду")} onClick={()=>navigator.clipboard.writeText(logs.worker_command).then(()=>notify(tr("Команда скопирована")))}><Copy size={13}/></IconButton></div><pre>{logs.worker_command}</pre></details>}<div className="provenance-grid"><span>{tr("Версия Studio")}<strong>{current.studio_version||tr("Не записано")}</strong></span><span>Studio EXE SHA-256<strong title={current.studio_sha256}>{current.studio_sha256?short(current.studio_sha256,22):tr("Не записано")}</strong></span><span>{tr("Версия движка")}<strong>{current.engine_version}</strong></span><span>{tr("Режим символов")}<strong>{current.offline ? tr("Офлайн") : tr("Загрузка разрешена")}</strong></span><span>{tr("Начало (UTC)")}<strong>{time(current.started)}</strong></span><span>{tr("Источник")}<strong>{active.kind === 'demo' ? tr("Синтетические данные") : short(current.input_sha256 || tr("SHA-256 рассчитывается"), 22)}</strong></span></div><div className="log-label">{tr(current.purpose==='pipeline'?'ЖУРНАЛ КОНВЕЙЕРА':"ЖУРНАЛ VOLATILITY")}<small>{tr("последние 50 KB")}</small></div><pre className="engine-log">{logs.text || logs.error || tr("Сообщений пока нет.")}</pre></div> : <div>
-                    {!completed ? <Empty icon={FolderOpen} title={tr("Извлечённых файлов нет")} text={tr("Файлы доступны после успешного завершения запуска. Проверьте статус и журнал.")}/>
+                    {addressDump && <DumpFileOutcomes runId={current.id} status={current.status}/>}
+                    {!completed && addressDump ? null : !completed ? <Empty icon={FolderOpen} title={tr("Извлечённых файлов нет")} text={tr("Файлы доступны после успешного завершения запуска. Проверьте статус и журнал.")}/>
                         : artifactError ? <div className="timeline-feedback"><p role="alert">{tr('Не удалось загрузить список извлечённых файлов')}: {artifactError}</p><button className="button secondary" onClick={()=>setArtifactAttempt(n=>n+1)}>{tr('Повторить')}</button></div>
                         : !artifacts ? <div className="timeline-feedback" role="status"><Loader2 size={18} className="spin"/>{tr('Загружаем извлечённые файлы…')}</div>
                         : artifacts.length ? <RunArtifacts runId={current.id} files={artifacts} notify={notify} failure={failure}/>
                         : <Empty icon={FolderOpen} title={tr("Извлечённых файлов нет")} text={mapOnly ? '' : tr("Плагины с опциями извлечения сохраняют файлы в отдельный каталог запуска. Здесь будут доступны ссылки на них.")}/>}
                 </div>}</>}</section></div>
     {context&&<ResultContextMenu target={context} close={()=>setContext(null)} copy={copyResult}/>}
-    {row && current && <div className="sheet-backdrop" onClick={() => setRow(null)}><section ref={inspectorRef} className="plugin-sheet row-sheet" role="dialog" aria-modal="true" aria-label={tr("Подробности строки")} onClick={e => e.stopPropagation()}><div className="sheet-top"><span>{tr("ИНСПЕКТОР АРТЕФАКТА")}</span><IconButton title={tr("Закрыть инспектор")} onClick={() => setRow(null)}><X size={20}/></IconButton></div><div className="sheet-content"><div className="eyebrow">{current.plugin.split('.').at(-1)} / ROW {row.index + 1}</div><h2>{String(row.data.ImageFileName || row.data.Process || row.data.Owner || row.data.Variable || row.data.Name || tr("Подробности строки"))}</h2>{pid !== undefined && <span className="pid-pill">PID {String(pid)}</span>}<p className="address-note">{tr(current.purpose==='pipeline'&&current.params.source==='image'?'Offset — смещение байтов в исходном файле.':'Адреса и смещения заданы плагином. Они могут относиться к виртуальной или физической памяти и не равны смещению в файле.')}</p>{dumpFiles && <FileScanPivot key={current.id+':'+row.index} runId={current.id} rowIndex={row.index} failure={failure}
-            open={(parameter,address)=>{setRow(null);openPlugin(dumpFiles,{[parameter]:[address]});}}/>}<dl className="row-details">{Object.entries(row.data).map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{value(v)}</dd></div>)}</dl>{pid !== undefined && <><h3 className="small-heading">{tr("Продолжить исследование PID")} {String(pid)}</h3><div className="pid-actions">{pidTools.map(({plugin, params}) => <button key={plugin.id} onClick={() => { setRow(null); openPlugin(plugin, params); }}><Terminal size={14}/>{params.dump ? tr('Извлечь память процесса') : plugin.name}<ArrowUpRight size={13}/></button>)}</div></>}<h3 className="small-heading">{tr("Заметка аналитика")}</h3><ObservationNote key={current.id+":"+row.index} initial={note} change={text=>{observationText.current=text}}/><div className="row-source"><Hash size={13}/><span>{tr("Запуск")} {current.id} {tr("\u00B7 строка")} {row.index + 1}<small>{tr("Источник и параметры сохраняются вместе с наблюдением.")}</small></span></div></div><div className="sheet-bottom"><button className="button secondary" onClick={() => navigator.clipboard.writeText(JSON.stringify(row.data, null, 2)).then(() => notify(tr("JSON строки скопирован")))}><Copy size={15}/>JSON</button><button className="button primary" onClick={() => saveRow(row, observationText.current)}><BookMarked size={15}/>{tr("Сохранить наблюдение")}</button></div></section></div>}
+    {row && current && <div className="sheet-backdrop" onClick={() => setRow(null)}><section ref={inspectorRef} className="plugin-sheet row-sheet" role="dialog" aria-modal="true" aria-label={tr("Подробности строки")} onClick={e => e.stopPropagation()}><div className="sheet-top"><span>{tr("ИНСПЕКТОР АРТЕФАКТА")}</span><IconButton title={tr("Закрыть инспектор")} onClick={() => setRow(null)}><X size={20}/></IconButton></div><div className="sheet-content"><div className="eyebrow">{current.plugin.split('.').at(-1)} / ROW {row.index + 1}</div><h2>{String(row.data.ImageFileName || row.data.Process || row.data.Owner || row.data.Variable || row.data.Name || tr("Подробности строки"))}</h2>{pid !== undefined && <span className="pid-pill">PID {String(pid)}</span>}<p className="address-note">{tr(current.purpose==='pipeline'&&current.params.source==='image'?'Offset — смещение байтов в исходном файле.':'Адреса и смещения заданы плагином. Они могут относиться к виртуальной или физической памяти и не равны смещению в файле.')}</p>{dumpFiles && <FileScanPivot key={'dumpfiles:'+current.id+':'+row.index} runId={current.id} rowIndex={row.index} failure={failure}
+            open={(parameter,addresses)=>{setRow(null);openPlugin(dumpFiles,{[parameter]:addresses});}}/>}<dl className="row-details">{Object.entries(row.data).map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{value(v)}</dd></div>)}</dl>{pid !== undefined && <><h3 className="small-heading">{tr("Продолжить исследование PID")} {String(pid)}</h3><div className="pid-actions">{pidTools.map(({plugin, params}) => <button key={plugin.id} onClick={() => { setRow(null); openPlugin(plugin, params); }}><Terminal size={14}/>{params.dump ? tr('Извлечь память процесса') : plugin.name}<ArrowUpRight size={13}/></button>)}</div></>}<h3 className="small-heading">{tr("Заметка аналитика")}</h3><ObservationNote key={current.id+":"+row.index} initial={note} change={text=>{observationText.current=text}}/><div className="row-source"><Hash size={13}/><span>{tr("Запуск")} {current.id} {tr("\u00B7 строка")} {row.index + 1}<small>{tr("Источник и параметры сохраняются вместе с наблюдением.")}</small></span></div></div><div className="sheet-bottom"><button className="button secondary" onClick={() => api<string>(`/runs/${current.id}/rows/${row.index}/json`).then(text=>navigator.clipboard.writeText(text)).then(() => notify(tr("JSON строки скопирован"))).catch(failure)}><Copy size={15}/>JSON</button><button className="button primary" onClick={() => saveRow(row, observationText.current)}><BookMarked size={15}/>{tr("Сохранить наблюдение")}</button></div></section></div>}
   </>;
 }
 function BookmarksView({ active, bookmarks, openResult, reload, failure }: {
@@ -670,7 +791,7 @@ function TimelineView({ active, runs, openResult, failure }: SharedProps & {
         if(mode!=='artifacts')return;
         const controller=new AbortController();
         const params=new URLSearchParams({offset:String(eventPage*100),limit:'100',q:search,scope:runFilter==='latest'?'latest':'all'});if(!['latest','all'].includes(runFilter))params.set('run_id',runFilter);
-        api<Page>(`/cases/${active.id}/timeline?${params}`,{signal:controller.signal}).then(data=>{
+        api<Page>(`/cases/${active.id}/timeline?display=true&${params}`,{signal:controller.signal}).then(data=>{
             if(controller.signal.aborted)return;
             if(eventPage>0&&eventPage*100>=data.total){setEventPage(Math.max(0,Math.ceil(data.total/100)-1));return}
             setResponse({key,data});setLoadError(null);
@@ -703,10 +824,12 @@ function SettingsView({ onSaved, notify, failure }: {
     failure: (e: unknown) => void;
 }) { const resource=useResource(()=>api<Settings>('/settings'));const [config, setConfig] = useState<Settings|null>(null), [symbolText, setSymbolText] = useState(''), [pluginText, setPluginText] = useState(''), [saving, setSaving] = useState(false); useEffect(()=>{if(resource.state.status!=='ready')return;const c=resource.state.value;setConfig(c);setSymbolText(c.symbol_dirs.join('\n'));setPluginText(c.plugin_dirs.join('\n'))},[resource.state]);async function save() {if(!config||resource.state.status!=='ready'||saving)return;if(!Number.isInteger(config.memory_limit_mb??0)||(config.memory_limit_mb??0)<0){failure(new Error(tr('Введите лимит от 0,25 до 1024 ГБ')));return} setSaving(true); try {
     const r = await api<{
+        settings: Settings;
         catalog: {
             plugins: Plugin[];
         };
     }>('/settings', { method: 'PUT', body: JSON.stringify({ ...config, symbol_dirs: symbolText.split('\n').map(s => s.trim()).filter(Boolean), plugin_dirs: pluginText.split('\n').map(s => s.trim()).filter(Boolean) }) });
+    setConfig(r.settings);
     onSaved(r.catalog);
     notify(tr("Настройки сохранены. Каталог плагинов обновлён."));
 }
@@ -715,6 +838,6 @@ catch (e) {
 }
 finally {
     setSaving(false);
-} } if(!config||resource.state.status!=='ready')return <ResourceFeedback title={tr(resource.state.status==='error'?'Не удалось загрузить настройки':'Загружаем настройки…')} error={resource.state.error} retry={resource.reload}/>;return <><div className="page-heading engine-settings-heading"><div><h1>{tr("Настройки приложения")}<span>.</span></h1><p>{tr("Символы, дополнительные плагины и доступ к сети.")}</p></div></div><div className="settings-layout"><section className="panel settings-panel"><div className="settings-section"><h2><Globe size={19}/>{tr("Символы и сеть")}</h2><label className="switch-row"><span><strong>{tr("Офлайн-режим")}</strong><small>{tr("Запретить Volatility загружать символы из сети. Для Windows, Linux и macOS могут потребоваться локальные символы.")}</small></span><input type="checkbox" role="switch" checked={config.offline} onChange={e => setConfig({ ...config, offline: e.target.checked })}/></label><DirectoryPicker paths={symbolText.split('\n').filter(Boolean)} onChange={paths=>setSymbolText(paths.join('\n'))} description={tr('Выберите папку с данными ОС, если она нужна для вашего образа.')} failure={failure}/></div><ResourceSettings config={config} setConfig={setConfig}/><div className="settings-section"><h2><PlugZap size={19}/>{tr("Дополнительные плагины")}</h2><p>{tr("Только доверенные Python-плагины: их код выполняется на вашем компьютере.")}</p><DirectoryPicker paths={pluginText.split('\n').filter(Boolean)} onChange={paths=>setPluginText(paths.join('\n'))} description={tr('Выберите папку с дополнительными плагинами.')} failure={failure}/></div><div className="settings-save"><span>{tr("Новые настройки применяются к новым запускам.")}</span><button className="button primary" onClick={save} disabled={saving}>{saving ? <Loader2 size={16} className="spin"/> : <Check size={16}/>}{tr("Сохранить и обновить")}</button></div></section></div></>; }
+} } if(!config||resource.state.status!=='ready')return <ResourceFeedback title={tr(resource.state.status==='error'?'Не удалось загрузить настройки':'Загружаем настройки…')} error={resource.state.error} retry={resource.reload}/>;return <><div className="page-heading engine-settings-heading"><div><h1>{tr("Настройки приложения")}<span>.</span></h1><p>{tr("Символы, дополнительные плагины и доступ к сети.")}</p></div></div><div className="settings-layout"><section className="panel settings-panel"><div className="settings-section"><h2><Globe size={19}/>{tr("Символы и сеть")}</h2><label className="switch-row"><span><strong>{tr("Офлайн-режим")}</strong><small>{tr("Запретить Volatility загружать символы из сети. Для Windows, Linux и macOS могут потребоваться локальные символы.")}</small></span><input type="checkbox" role="switch" checked={config.offline} onChange={e => setConfig({ ...config, offline: e.target.checked })}/></label><DirectoryPicker paths={symbolText.split('\n').filter(Boolean)} onChange={paths=>setSymbolText(paths.join('\n'))} description={tr('Выберите папку с данными ОС, если она нужна для вашего образа.')} failure={failure}/>{config.unavailable_symbol_dirs?.filter(path=>symbolText.split('\n').includes(path)).map(path=><p key={path} className="unavailable-library">{tr('Папка недоступна и пропускается при анализе')} <span title={path}>{path}</span></p>)}</div><ResourceSettings config={config} setConfig={setConfig}/><div className="settings-section"><h2><PlugZap size={19}/>{tr("Дополнительные плагины")}</h2><p>{tr("Только доверенные Python-плагины: их код выполняется на вашем компьютере.")}</p><DirectoryPicker paths={pluginText.split('\n').filter(Boolean)} onChange={paths=>setPluginText(paths.join('\n'))} description={tr('Выберите папку с дополнительными плагинами.')} failure={failure}/></div><div className="settings-save"><span>{tr("Новые настройки применяются к новым запускам.")}</span><button className="button primary" onClick={save} disabled={saving}>{saving ? <Loader2 size={16} className="spin"/> : <Check size={16}/>}{tr("Сохранить и обновить")}</button></div></section></div></>; }
 
 function BannerValue({raw}:{raw:unknown}){const parsed=parseWindowsBanner(raw);return parsed?<span className="banner-value"><strong>{parsed.pdb}</strong><small><span>GUID {parsed.guid}</span><span>{tr("Ревизия")} {parsed.age}</span></small></span>:<>{value(raw)}</>}

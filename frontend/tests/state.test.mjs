@@ -271,6 +271,28 @@ test('a failed notebook save retains text, blocks close and can be retried',asyn
  let failed=true;const written=[];const store=new NotebookStore(async()=>({text:'original',draft:null}),async(id,text)=>{if(failed)throw new Error('disk full');written.push(text)},60000);
  await store.load('A');store.edit('A','important findings');await assert.rejects(store.flushAll(),/disk full/);assert.equal(store.snapshot('A').status,'error');assert.equal(store.snapshot('A').text,'important findings');failed=false;await store.flushAll();assert.deepEqual(written,['important findings']);
 });
+test('a failed in-flight notebook save can be reconciled after restoring the old text',async()=>{
+ const gate=deferred(),writes=[];let persisted='original';
+ const store=new NotebookStore(async()=>({text:persisted,draft:null}),async(id,text)=>{
+  writes.push(text);persisted=text;
+  if(writes.length===1)await gate.promise;
+ },60000);
+ await store.load('case');
+ store.edit('case','intermediate');
+ const saving=store.flush('case');
+ await Promise.resolve();
+ store.edit('case','original');
+ const stillSaving=store.snapshot('case').status;
+ gate.reject(new Error('response lost after save'));
+ await assert.rejects(saving,/response lost/);
+ assert.equal(store.snapshot('case').status,'error');
+ assert.equal(persisted,'intermediate');
+ await store.flush('case');
+ assert.equal(persisted,'original');
+ assert.equal(store.snapshot('case').status,'ready');
+ assert.equal(stillSaving,'saving');
+ assert.deepEqual(writes,['intermediate','original']);
+});
 test('notebooks recover legacy drafts and remain isolated between cases and a new session',async()=>{
  const database=new Map([['A',{text:'saved',draft:'recovered'}],['workspace',{text:'shared',draft:null}]]);let reads=0;
  const create=()=>new NotebookStore(async id=>{reads++;return database.get(id)??{text:'',draft:null}},async(id,text)=>{database.set(id,{text,draft:null})},60000);

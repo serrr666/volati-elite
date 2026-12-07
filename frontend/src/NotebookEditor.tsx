@@ -20,8 +20,10 @@ export function NotebookEditor({scope,title,focus=false}:{scope:string;title:str
         const next=matchIndex<0?(direction===1?0:matches.length-1):(matchIndex+direction+matches.length)%matches.length;
         const match=matches[next];
         setMatchIndex(next);
-        input.current?.focus();
+        const findControl=document.activeElement;
+        input.current?.focus({preventScroll:true});
         input.current?.setSelectionRange(match.index,match.index+match[0].length);
+        if(findControl instanceof HTMLElement)findControl.focus({preventScroll:true});
     }
     useEffect(()=>{void investigationNotes.load(scope).catch(()=>{});return()=>{void investigationNotes.flush(scope).catch(()=>{})}},[scope]);
     useEffect(()=>{if(focus&&state.loaded&&!focused.current){input.current?.focus();focused.current=true}},[focus,state.loaded]);

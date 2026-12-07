@@ -17,11 +17,16 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T>(path:string, options:RequestInit={}):Promise<T> {
+async function request(path:string, options:RequestInit) {
   const response=await fetch('/api'+path,{...options,headers:{...(options.body && !(options.body instanceof FormData)?{'Content-Type':'application/json'}:{}),...options.headers}});
   if(!response.ok){let message=`HTTP ${response.status}`;try{const data=await response.json();message=errorMessage(data.detail,response.status)}catch{/* retain HTTP status */}throw new ApiError(response.status,message)}
-  return response.json();
+  return response;
 }
+
+export async function api<T>(path:string, options:RequestInit={}):Promise<T> {
+  return (await request(path,options)).json();
+}
+
 export const post=<T>(path:string,data:unknown={})=>api<T>(path,{method:'POST',body:JSON.stringify(data)});
 export const value=(v:unknown):string=>v===null||v===undefined?'—':typeof v==='object'?JSON.stringify(v):String(v);
 export function bytes(n:number){if(!Number.isFinite(n)||n<=0)return '0 B';const i=Math.max(0,Math.min(4,Math.floor(Math.log(n)/Math.log(1024))));return `${(n/1024**i).toFixed(i>1?1:0)} ${['B','KiB','MiB','GiB','TiB'][i]}`} 

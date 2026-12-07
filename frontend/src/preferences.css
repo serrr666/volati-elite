@@ -8,3 +8,18 @@
 .overview-suggestion-actions{display:flex;align-items:center;gap:8px}
 .overview-suggestion-option{font-size:14px;font-weight:550;cursor:pointer}
 .overview-suggestion-option input{width:18px;height:18px;accent-color:var(--accent);cursor:pointer}
+.result-context-menu > .delete-run-action,
+.button.delete-run-action,
+.delete-run-description [role="alert"] {
+  color: #ffa0a6;
+}
+[data-theme="light"] .result-context-menu > .delete-run-action,
+[data-theme="light"] .button.delete-run-action,
+[data-theme="light"] .delete-run-description [role="alert"] {
+  color: #a12332;
+}
+.delete-run-description {padding: 20px 26px; color: var(--muted); line-height: 1.55;}
+.delete-run-description p {margin: 0;}
+.delete-run-description [role="alert"] {margin-top: 10px;}
+
+.unavailable-library span { display: block; overflow-wrap: anywhere; }

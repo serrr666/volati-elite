@@ -1,8 +1,9 @@
-import {useEffect,useRef,type RefObject} from 'react';
+import {useLayoutEffect,useRef,type RefObject} from 'react';
 const stack:HTMLElement[]=[];
-export function useDialogFocus(ref:RefObject<HTMLElement|null>,close:()=>void){
+export function useDialogFocus(ref:RefObject<HTMLElement|null>,close:()=>void,active=true){
     const latest=useRef(close);latest.current=close;
-    useEffect(()=>{
+    useLayoutEffect(()=>{
+        if(!active)return;
         const dialog=ref.current;if(!dialog)return;
         const previous=document.activeElement as HTMLElement|null;
         const controls=()=>Array.from(dialog.querySelectorAll<HTMLElement>('button:not(:disabled),a[href],summary,input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]')).filter(el=>el.getClientRects().length&&!el.matches(':disabled'));
@@ -19,5 +20,5 @@ export function useDialogFocus(ref:RefObject<HTMLElement|null>,close:()=>void){
         };
         window.addEventListener('keydown',key,true);
         return()=>{window.removeEventListener('keydown',key,true);const index=stack.indexOf(dialog);if(index>=0)stack.splice(index,1);if(previous?.isConnected&&(!stack.length||stack.at(-1)?.contains(previous)))previous.focus()};
-    },[ref]);
+    },[ref,active]);
 }

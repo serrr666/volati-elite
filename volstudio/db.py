@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -30,6 +32,46 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def compact_filter_token(token):
+    # A single UTF-8 character can occupy twelve bytes in an encoded URL.
+    # Keep ordinary typed tokens readable and long values selectable via GET.
+    if len(token) <= 512:
+        return token
+    return 'sha256:' + hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+
+def row_data(encoded, display=False):
+    """Keep every digit of a stored integer when rendering it in a browser."""
+    if not display:
+        return json.loads(encoded)
+    def browser_integer(token):
+        number = int(token)
+        return number if abs(number) <= 2**53 - 1 else token
+    return json.loads(encoded, parse_int=browser_integer)
+
+
+def wide_integer(text):
+    """SQLite numeric sort key for the renderer’s stringified large integers."""
+    if not re.fullmatch(r'-?(?:[1-9][0-9]{15,4095})', text):
+        return None
+    integer = int(text)
+    if abs(integer) <= 2**53 - 1:
+        return None
+    return float(text)
+
+
+def wide_order_key(encoded, column):
+    """Exact tie breaker for numbers that round to the same SQLite REAL."""
+    value = json.loads(encoded)[column]
+    if isinstance(value, float) and math.isinf(value):
+        return b'\x00\x00' if value < 0 else b'\xff\xff'
+    # At this magnitude every finite binary64 value is already integral.
+    integer = int(value)
+    width = integer.bit_length() // 8 + 1
+    length_order = 32768 - width if integer < 0 else 32768 + width
+    return length_order.to_bytes(2, 'big') + integer.to_bytes(width, 'big', signed=True)
+
+
 def contains_value(encoded, query):
     """Literal search of values, excluding JSON keys, escapes and punctuation."""
     needle=query.casefold()
@@ -49,8 +91,11 @@ def connection(*, check_same_thread=True):
     conn.row_factory = sqlite3.Row
     conn.create_function("studio_casefold", 1, lambda value: value.casefold() if isinstance(value, str) else value, deterministic=True)
     conn.create_collation("studio_text", compare_text)
-    conn.create_function("studio_exact_integer",2,lambda data,key:str(json.loads(data)[key]),deterministic=True)
+    conn.create_function("studio_exact_number",2,lambda data,key:str(json.loads(data)[key]),deterministic=True)
+    conn.create_function("studio_wide_integer",1,wide_integer,deterministic=True)
+    conn.create_function("studio_wide_order_key",2,wide_order_key,deterministic=True)
     conn.create_function("studio_contains", 2, contains_value, deterministic=True)
+    conn.create_function("studio_filter_token", 1, compact_filter_token, deterministic=True)
     conn.execute("PRAGMA foreign_keys=ON")
     try:
         yield conn
@@ -107,6 +152,9 @@ def init():
         CREATE TABLE IF NOT EXISTS note_drafts (
           case_id TEXT PRIMARY KEY REFERENCES cases(id),
           text TEXT NOT NULL, updated TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS deleted_run_outputs (
+          run_id TEXT PRIMARY KEY, case_id TEXT NOT NULL
         );
         """)
         for table, additions in {

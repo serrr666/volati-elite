@@ -2,6 +2,16 @@
 import os
 import re
 
+def local_download(request, page, port):
+    """Accept engine exports and text notes created by this window."""
+    url = request.url()
+    if url.scheme() == 'blob':
+        if request.page() != page or request.mimeType().partition(';')[0] != 'text/plain':
+            return False
+        from PySide6.QtCore import QUrl
+        url = QUrl(url.path())
+    return url.scheme() == 'http' and url.host() == '127.0.0.1' and url.port() == port and not url.userInfo()
+
 def configure_graphics(environ=None,platform=None):
     env=os.environ if environ is None else environ
     windows=(os.name=='nt') if platform is None else platform=='nt'

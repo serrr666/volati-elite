@@ -11,18 +11,18 @@ import re
 import threading
 import uuid
 from datetime import datetime, timezone
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from anyio import to_thread
-from fastapi import FastAPI, HTTPException, Request, UploadFile, Query
+from fastapi import FastAPI, HTTPException, Path as PathParameter, Request, UploadFile, Query
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, ConfigDict
 
-from . import __version__, catalog, db, runner
+from . import __version__, catalog, db, run_deletion, runner
 from .artifact_hashes import ArtifactChanged, artifact_digests
 from .artifact_files import path_in_run, recorded_listing
 from .pipeline import PipelineInput
@@ -32,11 +32,15 @@ from .security import API_TOKEN,TOKEN_HEADER,authenticated
 from .localization import default_language,default_theme,SUPPORTED_LANGUAGES
 
 ROOT = Path(__file__).resolve().parent.parent
+SQLITE_INTEGER_MAX = 2**63 - 1
+ResultIndex = Annotated[int, PathParameter(ge=-SQLITE_INTEGER_MAX - 1, le=SQLITE_INTEGER_MAX)]
+ResultOffset = Annotated[int, Query(le=SQLITE_INTEGER_MAX)]
 
 
 @asynccontextmanager
 async def lifespan(app):
     db.init()
+    await asyncio.to_thread(run_deletion.cleanup_pending)
     await asyncio.to_thread(catalog.refresh, db.settings())
     runner.start()
     yield
@@ -98,7 +102,7 @@ class BatchInput(BaseModel):
 
 class BookmarkInput(BaseModel):
     run_id: str
-    row_idx: int = Field(ge=0)
+    row_idx: int = Field(ge=0, le=SQLITE_INTEGER_MAX)
     note: str = Field(default="", max_length=20000)
 
 
@@ -234,28 +238,37 @@ def plugins():
 
 @app.get("/api/settings")
 def settings():
-    return db.settings()
+    return settings_status(db.settings())
+
+
+def settings_status(config):
+    from .symbol_store import unavailable
+    return {**config, 'unavailable_symbol_dirs': unavailable(config['symbol_dirs'])}
 
 
 @app.put("/api/settings")
 def save_settings(values: SettingsInput):
     config = values.model_dump()
-    for field in ("symbol_dirs", "plugin_dirs"):
-        resolved = []
-        for path in config[field]:
-            p = Path(path).expanduser().resolve()
-            if not p.is_dir():
-                raise HTTPException(400, f"Directory does not exist: {path}")
-            resolved.append(str(p))
-        config[field] = resolved
     with catalog.UPDATE_LOCK:
+        saved_symbol_dirs = set(db.settings()['symbol_dirs'])
+        for field in ('symbol_dirs', 'plugin_dirs'):
+            resolved = []
+            for path in config[field]:
+                if field == 'symbol_dirs' and path in saved_symbol_dirs:
+                    resolved.append(path)
+                    continue
+                p = Path(path).expanduser().resolve()
+                if not p.is_dir():
+                    raise HTTPException(400, f'Directory does not exist: {path}')
+                resolved.append(str(p))
+            config[field] = resolved
         candidate = catalog.refresh(config,False)
         if candidate['status']!='ready':
             raise HTTPException(422,'Настройки не применены. Не удалось загрузить плагины: '+'; '.join(candidate['warnings'])[-2000:])
         with catalog.STATE_LOCK:
             db.save_settings(config)
             catalog.CATALOG = candidate
-    return {"settings": config, "catalog": candidate}
+    return {"settings": settings_status(config), "catalog": candidate}
 
 
 @app.post("/api/plugins/refresh")
@@ -336,15 +349,20 @@ def snapshot_inventory(case_id: str):
         raise HTTPException(404, 'The snapshot inventory could not be read') from None
 
 
-@app.post('/api/cases/{case_id}/detect')
-def redetect(case_id: str):
+def restart_detection(case_id):
+    from . import detection
     case=case_or_404(case_id)
     if case['kind']=='demo':
         raise HTTPException(409,'The training case has no source file')
-    if db.one("SELECT id FROM runs WHERE case_id=? AND purpose LIKE 'detection%' AND status IN ('queued','running','indexing')",(case_id,)):
-        raise HTTPException(409,'Image identification is already in progress')
-    from .detection import start
-    start(case_id)
+    with runner.PROCESS_LOCK:
+        if db.one("SELECT id FROM runs WHERE case_id=? AND purpose LIKE 'detection%' AND status IN ('queued','running','indexing')",(case_id,)):
+            raise HTTPException(409,'Image identification is already in progress')
+        return detection.start(case_id)
+
+
+@app.post('/api/cases/{case_id}/detect')
+def redetect(case_id: str):
+    restart_detection(case_id)
     return case_or_404(case_id)
 
 
@@ -392,9 +410,17 @@ def update_case(case_id: str, values: CaseUpdate):
     # and then silently ignore another invalid field in the same request.
     if data:
         assignments=[f'{key}=?' for key in data]
-        if 'os' in data:
-            assignments.extend(["detect_status='manual'","detect_message='ОС выбрана аналитиком'"])
-        db.execute('UPDATE cases SET '+','.join(assignments)+' WHERE id=?',(*data.values(),case_id))
+        arguments=list(data.values())
+        changing_os = 'os' in data
+        if changing_os:
+            assignments.extend(["detect_status='manual'", "detect_message='ОС выбрана аналитиком'",
+                                "detected_banner=CASE WHEN os<>? THEN '' ELSE detected_banner END"])
+            arguments.append(data['os'])
+        # A finishing detection checks and publishes under this lock. Serialize
+        # manual OS selection with it so the analyst's choice wins.
+        with runner.PROCESS_LOCK if changing_os else nullcontext():
+            db.execute('UPDATE cases SET '+','.join(assignments)+' WHERE id=?',(*arguments,case_id))
+            return case_or_404(case_id)
     return case_or_404(case_id)
 
 
@@ -418,10 +444,14 @@ def prepared_run(case, values, cfg, inventory):
 
 
 def enqueue_many(case_id, values):
-    case=case_or_404(case_id)
     cfg, inventory = catalog.configuration()
-    prepared=[prepared_run(case,value,cfg,inventory) for value in values]
     with db.connection() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        row=connection.execute("SELECT * FROM cases WHERE id=?",(case_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404,"Case not found")
+        case=dict(row)
+        prepared=[prepared_run(case,value,cfg,inventory) for value in values]
         connection.executemany("""INSERT INTO runs(id,case_id,plugin,params,status,created,engine_version,offline,settings_json)
             VALUES(?,?,?,?,'queued',?,?,?,?)""",prepared)
     runner.WAKE.set()
@@ -487,8 +517,6 @@ def enqueue_pipeline(case_id: str, values: PipelineInput):
     if values.source == "image":
         if case["kind"] == "demo":
             raise HTTPException(422, "Учебный кейс не содержит файла памяти")
-        if case["hash_status"] == "failed":
-            raise HTTPException(409, "Не удалось проверить SHA-256 образа")
         fields = {"Offset", "Encoding", "Text", "Fragment", "_source_offset"}
     else:
         source = run_or_404(values.source_run)
@@ -509,9 +537,20 @@ def enqueue_pipeline(case_id: str, values: PipelineInput):
             fields = set(step.fields)
     run_id = uuid.uuid4().hex[:16]
     cfg, inventory = catalog.configuration()
-    db.execute("""INSERT INTO runs (id,case_id,plugin,params,status,created,engine_version,offline,settings_json,purpose)
-               VALUES (?,?,?,?,'queued',?,?,?,?,'pipeline')""",
-               (run_id,case_id,'studio.Pipeline',values.model_dump_json(),db.now(),inventory["version"],int(cfg["offline"]),json.dumps(cfg)))
+    with db.connection() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        if values.source == "image" and connection.execute(
+            "SELECT 1 FROM cases WHERE id=? AND hash_status='failed'", (case_id,),
+        ).fetchone():
+            raise HTTPException(409, "Не удалось проверить SHA-256 образа")
+        if values.source == "results" and not connection.execute(
+            "SELECT 1 FROM runs WHERE id=? AND case_id=? AND status='completed'",
+            (values.source_run, case_id),
+        ).fetchone():
+            raise HTTPException(409, "Исходный запуск больше недоступен")
+        connection.execute("""INSERT INTO runs (id,case_id,plugin,params,status,created,engine_version,offline,settings_json,purpose)
+            VALUES (?,?,?,?,'queued',?,?,?,?,'pipeline')""",
+            (run_id,case_id,'studio.Pipeline',values.model_dump_json(),db.now(),inventory["version"],int(cfg["offline"]),json.dumps(cfg)))
     runner.WAKE.set()
     return db.serialize_run(run_or_404(run_id))
 
@@ -524,51 +563,80 @@ def cancel_run(run_id: str):
     return {"ok": True}
 
 
+@app.delete("/api/runs/{run_id}")
+def delete_run(run_id: str):
+    return run_deletion.delete(run_id)
+
+
 @app.post("/api/runs/{run_id}/retry", status_code=201)
 def retry(run_id: str):
     run = run_or_404(run_id)
+    if run.get('purpose') in ('detection-banners', 'detection-windows'):
+        case_id = run['case_id']
+        detection_run_id = restart_detection(case_id)
+        if not detection_run_id:
+            raise HTTPException(409, case_or_404(case_id)['detect_message'])
+        return db.serialize_run(run_or_404(detection_run_id))
     if run.get("purpose") == "pipeline":
         return enqueue_pipeline(run["case_id"], PipelineInput.model_validate_json(run["params"]))
     return enqueue(run["case_id"], RunInput(plugin=run["plugin"], params=json.loads(run["params"])))
 
 
 @app.get('/api/runs/{run_id}/values')
-def column_values(run_id:str,column:str,q:str='',filters:str='',search:str='',offset:int=0,limit:int=100):
+def column_values(run_id:str,column:str,q:str='',filters:str='',search:str='',offset:ResultOffset=0,limit:int=100):
     run=run_or_404(run_id)
     return result_filters.values_page(db,run_id,json.loads(run['columns_json']),column,q,filters,search,offset,limit)
 
 
 @app.get('/api/runs/{run_id}/rows')
-def result_rows(run_id:str,offset:int=0,limit:int=100,q:str='',sort:str='',direction:Literal['asc','desc']='asc',filters:str=''):
+def result_rows(run_id:str,offset:ResultOffset=0,limit:int=100,q:str='',sort:str='',direction:Literal['asc','desc']='asc',filters:str='',display:bool=False):
     run=run_or_404(run_id);columns=json.loads(run['columns_json'])
     where,args=result_filters.predicate(run_id,columns,q,filters)
     offset,limit=max(0,offset),min(200,max(1,limit))
-    order,sort_args=result_filters.ordering(columns,sort,direction)
+    join,order,sort_args=result_filters.ordering(columns,sort,direction)
     count=run['row_count'] if not q and not filters and run['status']=='completed' else db.one('SELECT COUNT(*) n FROM result_rows WHERE '+where,args)['n']
-    data=db.all_rows('SELECT * FROM result_rows WHERE '+where+' ORDER BY '+order+' LIMIT ? OFFSET ?',[*args,*sort_args,limit,offset])
-    return {'rows':[{'index':r['idx'],'depth':r['depth'],'data':json.loads(r['data'])} for r in data],'columns':columns,'total':count,'offset':offset}
+    data=db.all_rows('SELECT result_rows.* FROM result_rows'+join+' WHERE '+where+' ORDER BY '+order+' LIMIT ? OFFSET ?',[*sort_args,*args,limit,offset])
+    return {'rows':[{'index':r['idx'],'depth':r['depth'],'data':db.row_data(r['data'],display)} for r in data],'columns':columns,'total':count,'offset':offset}
 
 
 @app.get('/api/runs/{run_id}/rows/{row_idx}')
-def result_row(run_id: str, row_idx: int):
+def result_row(run_id: str, row_idx: ResultIndex, display: bool = False):
     run_or_404(run_id)
     row=db.one('SELECT idx,depth,data FROM result_rows WHERE run_id=? AND idx=?',(run_id,row_idx))
     if not row:
         raise HTTPException(404,'Result row not found')
-    return {'index':row['idx'],'depth':row['depth'],'data':json.loads(row['data'])}
+    return {'index':row['idx'],'depth':row['depth'],'data':db.row_data(row['data'],display)}
+
+
+@app.get('/api/runs/{run_id}/rows/{row_idx}/json')
+def row_json(run_id: str, row_idx: ResultIndex):
+    return json.dumps(result_row(run_id, row_idx)['data'], ensure_ascii=False, indent=2)
+
+
+@app.get('/api/cases/{case_id}/result-search')
+def case_result_search(case_id: str, q: str = Query(max_length=500), cursor: str = Query(default='', max_length=256)):
+    case_or_404(case_id)
+    if not q.strip():
+        return {'matches': [], 'next_cursor': None}
+    return result_filters.search_case(db, case_id, q.strip(), cursor)
+
+
+def filescan_address(value):
+    address = str(value)
+    if not re.fullmatch(r'0[xX][0-9a-fA-F]{1,16}|[0-9]{1,20}', address):
+        return None
+    number = int(address, 16 if address.lower().startswith('0x') else 10)
+    return hex(number) if 0 < number < 2**64 else None
 
 
 @app.get('/api/runs/{run_id}/rows/{row_idx}/dumpfiles')
-def filescan_target(run_id: str, row_idx: int):
+def filescan_target(run_id: str, row_idx: ResultIndex, candidates: bool = False, after: int = Query(default=-1, ge=-1, le=SQLITE_INTEGER_MAX)):
     run = run_or_404(run_id)
     if run['plugin'] != 'windows.filescan.FileScan' or run['status'] != 'completed':
         raise HTTPException(409, 'A completed FileScan result is required')
     data = result_row(run_id, row_idx)['data']
-    address = str(data.get('Offset', ''))
-    if not re.fullmatch(r'0[xX][0-9a-fA-F]{1,16}|[0-9]{1,20}', address):
-        raise HTTPException(422, 'FileScan row has no usable address')
-    number = int(address, 16 if address.lower().startswith('0x') else 10)
-    if not 0 < number < 2**64:
+    address = filescan_address(data.get('Offset'))
+    if address is None:
         raise HTTPException(422, 'FileScan row has no usable address')
 
     # PoolScanner scans the underlying physical layer before Windows 10.
@@ -587,7 +655,22 @@ def filescan_target(run_id: str, row_idx: int):
                     parameter = 'physaddr'
                 elif version >= 10:
                     parameter = 'virtaddr'
-    return {'address': hex(number), 'parameter': parameter}
+    target = {'address': address, 'parameter': parameter}
+    if not candidates:
+        return target
+    path = data.get('Name')
+    matches = []
+    rows = []
+    if isinstance(path, str) and path:
+        rows = db.all_rows("""SELECT idx,data FROM result_rows WHERE run_id=? AND idx>? AND idx!=?
+            AND studio_casefold(json_extract(data,'$.Name'))=studio_casefold(?) ORDER BY idx LIMIT 41""",
+            (run_id,after,row_idx,path))
+        for row in rows[:40]:
+            related = filescan_address(json.loads(row['data']).get('Offset'))
+            if related and related != address and related not in matches:
+                matches.append(related)
+    return {**target, 'path':path if isinstance(path,str) else '', 'alternatives':matches,
+            'next_after':rows[39]['idx'] if len(rows)>40 else None}
 
 
 @app.get("/api/runs/{run_id}/logs")
@@ -664,6 +747,31 @@ def artifact_hashes(run_id: str, name: str):
         raise HTTPException(404, 'Extracted file could not be read') from None
 
 
+@app.get('/api/runs/{run_id}/artifact-preview')
+def artifact_preview(run_id: str, name: str):
+    from .file_extraction import preview
+    try:
+        return preview(artifact_path(run_id, name))
+    except OSError:
+        raise HTTPException(404, 'Extracted file could not be read') from None
+
+
+@app.get('/api/runs/{run_id}/dumpfiles-outcome')
+def dumpfiles_outcome(run_id: str):
+    from .file_extraction import DUMPFILES, addresses, diagnostics, outcome
+    run = run_or_404(run_id)
+    if run['plugin'] != DUMPFILES:
+        raise HTTPException(409, 'A DumpFiles run is required')
+    attempted = addresses(json.loads(run['params']))
+    if not attempted:
+        return []
+    files = {file['name']: file['available'] for file in artifacts(run_id)}
+    rows = (json.loads(row['data']) for row in db.all_rows(
+        'SELECT data FROM result_rows WHERE run_id=? ORDER BY idx',(run_id,))) if run['status']=='completed' else ()
+    root = Path(run['output_dir']).resolve() if run['output_dir'] else None
+    return outcome(run['status'], attempted, rows, files, diagnostics(root))
+
+
 def csv_safe(value):
     if value is None:
         return ""
@@ -672,15 +780,15 @@ def csv_safe(value):
     return value
 
 
-async def export_rows(where, args, order, sort_args):
+async def export_rows(join, where, args, order, sort_args):
     # Use one cursor per download so sorted exports perform a single sort.
     # Await calls in sequence, with AnyIO's default wait-for-worker cancellation.
     with db.connection(check_same_thread=False) as connection:
         connection.execute('PRAGMA temp_store=FILE')
         cursor = await to_thread.run_sync(
             connection.execute,
-            "SELECT idx,depth,data FROM result_rows WHERE "+where+" ORDER BY "+order,
-            (*args,*sort_args),
+            "SELECT idx,result_rows.depth,data FROM result_rows"+join+" WHERE "+where+" ORDER BY "+order,
+            (*sort_args,*args),
         )
         while batch := await to_thread.run_sync(cursor.fetchmany, 128):
             for row in batch:
@@ -694,14 +802,14 @@ def export(run_id: str, format: str = "csv",q:str="",filters:str="",sort:str="",
         raise HTTPException(409, "Run has not completed")
     columns = json.loads(run["columns_json"])
     where,args=result_filters.predicate(run_id,columns,q,filters)
-    order,sort_args=result_filters.ordering(columns,sort,direction)
+    join,order,sort_args=result_filters.ordering(columns,sort,direction)
     title = run["plugin"].replace(".", "_")
     if format == "json":
         async def json_stream():
             parts=['[']
             size=1
             first=True
-            async with aclosing(export_rows(where,args,order,sort_args)) as rows:
+            async with aclosing(export_rows(join,where,args,order,sort_args)) as rows:
                 async for row in rows:
                     data=json.loads(row["data"])
                     data["__depth"]=row["depth"]
@@ -731,7 +839,7 @@ def export(run_id: str, format: str = "csv",q:str="",filters:str="",sort:str="",
         writer.writerow(["_row", "_depth", *[csv_safe(col) for col in columns]])
         yield "\ufeff" + buffer.getvalue()
         buffer.seek(0); buffer.truncate(0)
-        async with aclosing(export_rows(where,args,order,sort_args)) as rows:
+        async with aclosing(export_rows(join,where,args,order,sort_args)) as rows:
             async for row in rows:
                 data = json.loads(row["data"])
                 writer.writerow([row["idx"], row["depth"], *[csv_safe(data.get(col)) for col in columns]])
@@ -744,12 +852,12 @@ def export(run_id: str, format: str = "csv",q:str="",filters:str="",sort:str="",
 
 
 @app.get("/api/cases/{case_id}/bookmarks")
-def bookmarks(case_id: str):
+def bookmarks(case_id: str, display: bool = False):
     case_or_404(case_id)
     rows = db.all_rows("""SELECT b.*,r.plugin,d.data FROM bookmarks b JOIN runs r ON r.id=b.run_id
                         JOIN result_rows d ON d.run_id=b.run_id AND d.idx=b.row_idx
                         WHERE b.case_id=? ORDER BY b.created DESC""", (case_id,))
-    return [{**r, "data": json.loads(r["data"])} for r in rows]
+    return [{**r, "data": db.row_data(r["data"],display)} for r in rows]
 
 
 @app.post("/api/cases/{case_id}/bookmarks", status_code=201)
@@ -759,9 +867,15 @@ def bookmark(case_id: str, values: BookmarkInput):
         raise HTTPException(400, "Row belongs to a different case")
     if not db.one("SELECT idx FROM result_rows WHERE run_id=? AND idx=?", (values.run_id, values.row_idx)):
         raise HTTPException(404, "Row not found")
-    db.execute("""INSERT INTO bookmarks VALUES (?,?,?,?,?,?)
+    with db.connection() as connection:
+        saved = connection.execute("""INSERT INTO bookmarks
+               SELECT ?,run.case_id,row.run_id,row.idx,?,?
+               FROM result_rows row JOIN runs run ON run.id=row.run_id
+               WHERE row.run_id=? AND row.idx=? AND run.case_id=?
                ON CONFLICT(run_id,row_idx) DO UPDATE SET note=CASE WHEN ? THEN excluded.note ELSE bookmarks.note END""",
-               (uuid.uuid4().hex[:16], case_id, values.run_id, values.row_idx, values.note, db.now(), "note" in values.model_fields_set))
+               (uuid.uuid4().hex[:16], values.note, db.now(), values.run_id, values.row_idx, case_id, "note" in values.model_fields_set))
+        if saved.rowcount == 0:
+            raise HTTPException(404, "Row not found")
     return {"ok": True}
 
 
@@ -792,14 +906,14 @@ def report(case_id: str):
 
 
 @app.get("/api/cases/{case_id}/timeline")
-def timeline(case_id: str,offset: int=Query(default=0,ge=0),limit: int=Query(default=100,ge=1,le=500),q: str=Query(default='',max_length=512),scope: Literal['all','latest']='all',run_id: str=Query(default='',max_length=64)):
+def timeline(case_id: str,offset: int=Query(default=0,ge=0,le=SQLITE_INTEGER_MAX),limit: int=Query(default=100,ge=1,le=500),q: str=Query(default='',max_length=512),scope: Literal['all','latest']='all',run_id: str=Query(default='',max_length=64),display: bool=False):
     case_or_404(case_id)
     if run_id:
         if scope!='all':raise HTTPException(422,'Choose a run or the latest-runs view, not both')
         run=run_or_404(run_id)
         if run['case_id']!=case_id or run['status']!='completed':raise HTTPException(404,'Completed run not found in this case')
     from .timeline import page
-    return page(case_id,offset,limit,q,scope,run_id)
+    return page(case_id,offset,limit,q,scope,run_id,display=display)
 
 
 @app.post("/api/demo", status_code=201)

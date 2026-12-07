@@ -13,6 +13,18 @@ from . import db
 SUFFIXES = ('.json', '.json.xz', '.json.gz', '.json.bz2', '.zip')
 
 
+def unavailable(directories):
+    missing = []
+    for directory in directories:
+        try:
+            if Path(directory).is_dir():
+                continue
+        except OSError:
+            pass
+        missing.append(directory)
+    return missing
+
+
 def candidates(directory):
     root = Path(directory).resolve()
     if not root.is_dir():
@@ -37,7 +49,7 @@ def candidates(directory):
             yield resolved, resolved.relative_to(root), stat
 
 
-def prepare(directories, progress=lambda message: None, cancelled=lambda: False):
+def prepare(directories, progress=lambda message: None, cancelled=lambda: False, *, warn=lambda message: None):
     """Return managed search paths, retaining content hashes for each snapshot.
 
     An unchanged source manifest (path/size/mtime) reuses its existing snapshot.
@@ -49,9 +61,14 @@ def prepare(directories, progress=lambda message: None, cancelled=lambda: False)
     store.mkdir(parents=True, exist_ok=True)
     paths = [str(downloads)]
     for directory in directories:
-        entries = sorted(candidates(directory), key=lambda item: str(item[1]))
         if cancelled():
             raise InterruptedError('Symbol import cancelled')
+        try:
+            entries = sorted(candidates(directory), key=lambda item: str(item[1]))
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            # A disconnected optional library must not prevent scans on other images.
+            warn(f'Studio: skipped unavailable OS analysis data folder: {directory}')
+            continue
         if not entries:
             continue
         metadata = [(str(p), str(relative), stat.st_size, stat.st_mtime_ns) for p, relative, stat in entries]

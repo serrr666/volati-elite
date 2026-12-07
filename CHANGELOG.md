@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.4.26
+
+- Preserve distinct pipeline rows with different field names, report the exact number of rows examined when an output limit is reached, and retain short UTF-16 tails after a fragment boundary.
+- Use compact identifiers for long column values so the same selection works in the results table and in CSV and JSON exports.
+- Discard unfinished DumpFiles outputs when cached pages are unavailable or reading stops partway through extraction.
+- Keep the selected run when reopening the active image, retry the same page of filter values, and keep a dismissed row inspector closed.
+- Keep Enter in notebook search from editing the observation text.
+- Show a single extraction action when opening a FileScan row from case search.
+- Keep case search open with its current query and keyboard focus while the list of runs finishes loading.
+- Verify that the portable executable contains the complete production interface before the build succeeds.
+
+## 0.4.25
+
+- Retry the latest notebook text after an uncertain save response, including when an undo restores the previous text.
+- Preserve a manual operating-system selection when background image detection finishes at the same time.
+- Validate result and timeline positions before passing them to SQLite.
+- Make the Python package installable with the pinned Windows build dependencies.
+
+## 0.4.24
+
+- Retain the current case query while inspecting rows, restore keyboard focus after closing search and include process context in matches.
+- Format the extracted-file hex preview in 16-byte rows with file-relative offsets.
+- Distinguish missing extracted files from addresses with no data, and flag partially available results.
+- Allow users to retry a failed case search without retyping the query.
+
+## 0.4.23
+
+- Search saved results across a case and open the original matching row.
+- Select addresses for the same FileScan path, see DumpFiles outcomes per address and inspect extracted-file signatures and first bytes.
+
+## 0.4.22
+
+- Retrying a Banners or Info run that was used for automatic detection now restarts image identification. Concurrent requests share the existing in-progress guard.
+
+## 0.4.21
+
+- Continue analysis when an optional OS data folder disappears. Mark unavailable folders in settings and record them in the run log.
+
+## 0.4.20
+
+- Preserve the original digits of large integer fields in the table, inspector, bookmarks and timeline. Copy a row as JSON with its original types.
+- Sort nearby 64-bit values accurately and distinguish close floating-point values in column filters.
+- Allow the desktop window to save notebook text files and prevent two sessions from opening the same workspace.
+- Keep pipelines over saved results available when the source image cannot be verified.
+
+## 0.4.19
+
+- Right-click a finished run to remove its results, log, extracted files and row bookmarks.
+
 ## 0.4.18
 
 - Match CSV downloads, clipboard copies and JSON exports to the current result filters and sort order.

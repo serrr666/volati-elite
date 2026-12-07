@@ -6,5 +6,5 @@ export type Run = {id:string;case_id:string;plugin:string;params:Record<string,u
 export type ResultRow = {index:number;depth:number;data:Record<string,unknown>};
 export type Bookmark = {id:string;case_id:string;run_id:string;row_idx:number;note:string;created:string;plugin:string;data:Record<string,unknown>};
 export type Health = {build_date?:string;app:string;version:string;engine_version:string;engine_status:string;plugin_count:number;warnings:string[];data_dir:string};
-export type Settings = {offline:boolean;symbol_dirs:string[];plugin_dirs:string[];memory_limit_mb?:number};
+export type Settings = {offline:boolean;symbol_dirs:string[];unavailable_symbol_dirs?:string[];plugin_dirs:string[];memory_limit_mb?:number};
 export type View = 'overview'|'plugins'|'results'|'bookmarks'|'timeline'|'settings'|'pipeline';

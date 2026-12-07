@@ -160,6 +160,21 @@ def test_custom_memory_budget_is_saved(client):
 
 
 def test_real_banners_auto_detection_unicode_path(client,image):
+    settings_before = db.settings()
+    missing = str(image.parent/'disconnected symbol library')
+    # Simulate a previously valid directory disappearing after it was saved.
+    db.save_settings({'symbol_dirs':[missing]})
+    try:
+        config = client.get('/api/settings').json()
+        assert config['unavailable_symbol_dirs'] == [missing]
+        assert client.put('/api/settings', json=config).status_code == 200
+        assert client.put('/api/settings', json={**config, 'symbol_dirs':[missing+' new']}).status_code == 400
+        verify_banners_with_missing_library(client, image, missing)
+    finally:
+        client.put('/api/settings', json=settings_before).raise_for_status()
+
+
+def verify_banners_with_missing_library(client, image, missing):
     before=image.read_bytes()
     response=client.post("/api/cases",json={"name":"Linux fixture","path":str(image),"os":"unknown"})
     assert response.status_code==201,response.text
@@ -175,6 +190,8 @@ def test_real_banners_auto_detection_unicode_path(client,image):
     assert image.read_bytes()==before
     exported=client.get(f"/api/runs/{runs[0]['id']}/export?format=json").json()
     assert "Linux version" in exported[0]["Banner"]
+    log = client.get(f"/api/runs/{runs[0]['id']}/logs").json()['text']
+    assert f'skipped unavailable OS analysis data folder: {missing}' in log
 
 
 @pytest.fixture(scope="module")

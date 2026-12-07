@@ -8,8 +8,12 @@ export class RequestScope {
 
     select(scope: string) {
         if (scope === this.scope) return;
-        this.controller?.abort();
         this.scope = scope;
+        this.invalidate();
+    }
+
+    invalidate() {
+        this.controller?.abort();
         this.generation++;
         this.pending = null;
     }

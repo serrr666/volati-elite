@@ -1,13 +1,13 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, get_ident
 from types import SimpleNamespace
 
 import pytest
 
-from volstudio import catalog, db, runner, timeline
-from volstudio.app import SettingsInput, refresh_plugins, save_settings
+from volstudio import catalog, db, detection, runner, timeline
+from volstudio.app import CaseUpdate, SettingsInput, refresh_plugins, save_settings, update_case
 
 
 @pytest.fixture
@@ -166,3 +166,50 @@ def test_frozen_discovery_outputs_are_isolated_and_removed(profile, monkeypatch)
         handles = [pool.submit(catalog.refresh, {"plugin_dirs": [plugin]}, False) for plugin in ("a.Plugin", "b.Plugin")]
         assert [handle.result(timeout=8) for handle in handles] == [inventory("a.Plugin"), inventory("b.Plugin")]
     assert len(set(outputs)) == 2 and not any(output.parent.exists() for output in outputs)
+
+
+def test_manual_os_selection_wins_if_detection_is_finishing(profile, monkeypatch):
+    legacy_timeline()
+    db.execute("UPDATE cases SET detect_status='windows' WHERE id='case'")
+    detecting, release_detection, selecting = Event(), Event(), Event()
+    chooser = None
+    lock, fetch = runner.PROCESS_LOCK, db.one
+
+    class ObservedLock:
+        def __enter__(self):
+            if get_ident() == chooser:
+                selecting.set()
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            return lock.__exit__(*exc)
+
+    def pause_after_status_read(sql, parameters=()):
+        record = fetch(sql, parameters)
+        if sql.startswith("SELECT detect_status FROM cases"):
+            detecting.set()
+            assert release_detection.wait(5)
+        return record
+
+    def finish_automatic():
+        with runner.PROCESS_LOCK:
+            detection.after_run({'id': 'mft', 'case_id': 'case', 'purpose': 'detection-windows'}, True)
+
+    def choose_linux():
+        nonlocal chooser
+        chooser = get_ident()
+        return update_case('case', CaseUpdate(os='linux'))
+
+    monkeypatch.setattr(runner, 'PROCESS_LOCK', ObservedLock())
+    monkeypatch.setattr(db, 'one', pause_after_status_read)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        automatic = pool.submit(finish_automatic)
+        try:
+            assert detecting.wait(5)
+            manual = pool.submit(choose_linux)
+            assert selecting.wait(5)
+        finally:
+            release_detection.set()
+        automatic.result(timeout=5)
+        assert manual.result(timeout=5)['os'] == 'linux'
+    assert fetch("SELECT os,detect_status FROM cases WHERE id='case'") == {'os': 'linux', 'detect_status': 'manual'}
