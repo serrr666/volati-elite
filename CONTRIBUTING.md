@@ -1,6 +1,6 @@
 # Contributing
 
-This is an early test version. Focused bug reports and small, reviewable improvements are welcome.
+Focused bug reports and small, reviewable improvements are welcome.
 
 For a bug report, include the app version, Windows version, plugin ID, relevant settings, expected behavior and steps to reproduce. Share sanitized logs or a public test image only when needed. Never include private memory captures, credentials or your complete profile folder.
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.0
+
+- First stable Volati Elite release for Windows x64.
+- Publish a portable executable and its SHA-256 checksum in GitHub Releases.
+
 ## 0.4.26
 
 - Preserve distinct pipeline rows with different field names, report the exact number of rows examined when an output limit is reached, and retain short UTF-16 tails after a fragment boundary.

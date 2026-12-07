@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "volati-elite"
-version = "0.4.26"
+version = "1.0.0"
 description = "A local-first guided memory forensics workbench powered by Volatility 3"
 requires-python = ">=3.11"
 dependencies = [

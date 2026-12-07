@@ -2,11 +2,11 @@
 
 **Volati Elite** (`volatielite`) is a portable Windows GUI for [Volatility 3](https://github.com/volatilityfoundation/volatility3). Open a RAM dump, run memory forensics plugins, and investigate processes, network connections and extracted files in one local workspace. Filter and export results, and keep notes linked to the rows you found.
 
-This is the official `serrr666/volati-elite` repository for the source code, Windows test builds and issue tracking. [Project website](https://serrr666.github.io/volati-elite/).
+This is the official `serrr666/volati-elite` repository for the source code, Windows releases and issue tracking. [Project website](https://serrr666.github.io/volati-elite/).
 
 ## Download
 
-[Windows x64 portable test builds](https://github.com/serrr666/volati-elite/releases)
+[Download for Windows x64](https://github.com/serrr666/volati-elite/releases/latest/download/VolatiElite.exe) · [Release notes](https://github.com/serrr666/volati-elite/releases/latest)
 
 Download `VolatiElite.exe` from the release assets and run it.
 
@@ -20,7 +20,7 @@ The portable build targets Windows x64 and was tested on Windows 11. The bundled
 4. Filter the results, bookmark useful rows and write down your findings in the investigation notebook.
 5. Use **Export → Copy CSV** to copy the results, or download them as CSV or JSON. Notes can be saved as TXT.
 
-The original image is read from its existing location. Case data, results, caches and notes are stored locally. The profile folder remains `%LOCALAPPDATA%\Vol3Studio` for compatibility with earlier test builds.
+The original image is read from its existing location. Case data, results, caches and notes are stored locally. The profile folder remains `%LOCALAPPDATA%\Vol3Studio` for compatibility with earlier versions.
 
 ## What is included
 
@@ -52,9 +52,9 @@ Windows is the desktop target. Analysis support for Windows, Linux and macOS ima
 
 ![Volati Elite plugin library](docs/images/plugins1.png)
 
-## Testing and feedback
+## Feedback
 
-Volati Elite is currently a test build for analyst feedback. Cross-check important findings with the underlying engine. An empty result does not establish that an artifact is absent.
+Cross-check important findings with the underlying engine. An empty result does not establish that an artifact is absent.
 
 Bug reports are welcome in [Issues](https://github.com/serrr666/volati-elite/issues), or in Telegram direct @serpf
 
