@@ -27,7 +27,7 @@
 body { margin: 0; color: var(--text); background: var(--background); line-height: 1.65; }
 .frame { width: min(1050px, calc(100% - 48px)); margin-inline: auto; }
 a { color: var(--accent); text-underline-offset: .22em; }
-a:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+a:focus-visible, video:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 .intro { padding: clamp(32px, 6vw, 68px) 0 34px; }
 h1, h2, p { margin: 0; }
 .wordmark { font-size: clamp(40px, 7vw, 68px); font-weight: 650; line-height: 1; letter-spacing: -.043em; }
@@ -39,7 +39,14 @@ h1, h2, p { margin: 0; }
 .button.primary { color: var(--background); border-color: var(--accent); background: var(--accent); }
 .button:hover { text-decoration: underline; }
 figure { margin: 0 0 34px; }
-figure img { display: block; width: 100%; height: auto; border: 1px solid var(--border); border-radius: 12px; }
+figure, #example-analysis, video { scroll-margin-top: 20px; }
+video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; background: #000; border-radius: 12px; }
+.player { position: relative; }
+.play { position: absolute; inset: 0; width: 100%; padding: 0; border: 0; border-radius: 12px; background: transparent; cursor: pointer; }
+.play span { position: absolute; bottom: 8%; left: 6%; display: flex; gap: .65em; align-items: center; padding: .7em 1.15em; border-radius: 2em; background: #fff5fa; color: #43142e; font: 600 clamp(12px, 1.6vw, 16px)/1.35 "Inter Variable", sans-serif; }
+.play span::before { content: ""; border: .4em solid transparent; border-left: .66em solid currentColor; border-right: 0; }
+.play:hover span { background: white; }
+.play:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 figcaption { margin-top: 7px; color: var(--muted); font-size: 14px; }
 .details { max-width: 70ch; padding: 17px 0 25px; }
 .details h2 { font-size: clamp(20px, 4vw, 27px); margin-bottom: 8px; line-height: 1.25; }

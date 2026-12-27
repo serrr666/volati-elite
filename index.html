@@ -15,7 +15,7 @@
   <meta property="og:image" content="https://raw.githubusercontent.com/serrr666/volati-elite/main/docs/images/home.png">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" href="/volati-elite/favicon.ico" type="image/x-icon">
-  <link rel="stylesheet" href="style.css?v=2">
+  <link rel="stylesheet" href="style.css?v=3">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -43,9 +43,36 @@
         <a class="button" href="https://github.com/serrr666/volati-elite">volati-elite on GitHub</a>
       </div>
     </section>
-    <figure>
-      <img src="https://raw.githubusercontent.com/serrr666/volati-elite/main/docs/images/home.png" alt="Volati Elite with its memory image picker, plugin library, results, and investigation notebook">
-      <figcaption>The Volati Elite workspace for opening a memory image.</figcaption>
+    <figure id="walkthrough">
+      <div id="example-analysis" class="player">
+        <video id="pipelines-timeline-demo" controls playsinline preload="none" width="1920" height="1080"
+               poster="assets/walkthrough.jpg" aria-label="Memory forensics with Volati Elite" aria-describedby="walkthrough-caption">
+          <source src="assets/volati-elite-walkthrough.mp4" type="video/mp4">
+          <track kind="captions" src="assets/walkthrough.en.vtt" srclang="en" label="English">
+          <a href="assets/volati-elite-walkthrough.mp4">Watch the Volati Elite walkthrough (MP4)</a>
+        </video>
+        <button type="button" class="play" aria-label="Play the Volati Elite walkthrough, 1 minute 22 seconds" hidden>
+          <span>Play video · 1:22</span>
+        </button>
+      </div>
+      <script>
+        const video = document.querySelector('.player video');
+        const play = document.querySelector('.player .play');
+        if (video.canPlayType('video/mp4')) {
+          play.addEventListener('click', () => {
+            play.hidden = true;
+            video.controls = true;
+            video.focus({ preventScroll: true });
+            video.play().catch(() => { /* Keep native controls available for a retry. */ });
+          });
+          video.controls = false;
+          play.hidden = false;
+        }
+      </script>
+      <figcaption id="walkthrough-caption">
+        Follow one process from a Windows memory dump through plugin results, notes, pipelines and the timeline.
+        <a href="assets/volati-elite-walkthrough.mp4" download>Download video (1:22 · 60 MB)</a>
+      </figcaption>
     </figure>
     <section class="details">
       <h2>Analyze memory, keep the evidence in view</h2>
@@ -63,22 +90,6 @@
         <li>Start with <code>PsList</code> or <code>PsTree</code> to review processes. Use <code>CmdLine</code> for command lines and <code>NetScan</code> for network artifacts.</li>
         <li>Filter the results, bookmark rows for follow-up, or export the table as CSV or JSON. The run log records the Volatility arguments.</li>
       </ol>
-    </section>
-    <section aria-labelledby="example-analysis">
-      <div class="details">
-        <h2 id="example-analysis">Example memory analysis</h2>
-      </div>
-      <figure>
-        <img src="assets/triage-demo.gif" width="1400" height="904" loading="lazy" decoding="async" alt="Volati Elite walkthrough from opening a memory dump to reviewing plugin results and recording findings">
-      </figure>
-    </section>
-    <section aria-labelledby="pipelines-timeline-demo">
-      <div class="details">
-        <h2 id="pipelines-timeline-demo">Pipelines, timeline, and batch runs</h2>
-      </div>
-      <figure>
-        <img src="assets/pipelines-timeline-demo.gif" width="1400" height="904" loading="lazy" decoding="async" alt="Volati Elite walkthrough of favorite plugins, a 14-plugin batch, pipelines, the timeline, case-wide search, and file recovery">
-      </figure>
     </section>
   </main>
   <footer class="frame site-footer"><a href="https://github.com/serrr666">serrr666 on GitHub</a><a href="https://github.com/serrr666/volati-elite/issues">Report an issue</a></footer>

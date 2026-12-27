@@ -1,0 +1,59 @@
+WEBVTT
+
+00:03.090 --> 00:05.843
+Drop a memory image into Volati Elite.
+
+00:05.910 --> 00:08.503
+Volati Elite detects Windows automatically.
+
+00:08.570 --> 00:13.313
+Run PsList, PsTree and CmdLine together.
+
+00:13.380 --> 00:16.643
+Use PsList to see what started cmd.exe.
+
+00:16.710 --> 00:19.803
+Its parent process ID (PPID) is 3496.
+
+00:19.870 --> 00:22.743
+PID 3496 belongs to UWkpjFjDzM.exe.
+
+00:22.810 --> 00:26.853
+Search all case results for that filename.
+
+00:26.920 --> 00:29.753
+Open the match in PsTree.
+
+00:29.820 --> 00:33.683
+wscript.exe launched UWkpjFjDzM.exe,
+which started cmd.exe.
+
+00:33.750 --> 00:37.213
+Bookmark all three rows.
+
+00:37.280 --> 00:40.583
+Each bookmark links back to its original row.
+
+00:40.650 --> 00:44.953
+Record your finding in Case notes.
+
+00:45.020 --> 00:48.441
+Star plugins to add them to Favorites.
+
+00:48.508 --> 00:53.663
+Queue 14 plugins in a single batch.
+
+00:53.730 --> 00:58.213
+Start a pipeline from NetScan results.
+
+00:58.280 --> 01:03.553
+Filter for remote port 4444.
+
+01:03.620 --> 01:08.533
+One row matches. It’s PID 3496 again.
+
+01:08.600 --> 01:14.303
+Find the same process in Timeline.
+
+01:14.370 --> 01:19.173
+PID 3496 started at 05:35:33 UTC.
