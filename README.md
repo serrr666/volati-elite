@@ -24,15 +24,25 @@ The original image is read from its existing location. Case data, results, cache
 
 ## What is included
 
-- A searchable plugin library with categories, practical descriptions and batch selection.
+- A searchable plugin library with favorites, reusable batch profiles and a queue you can reorder.
 - Structured result tables with adjustable columns, full-result search and filters by unique values.
-- Case notes, workspace notes and bookmarks linked to their source rows.
+- A process overview linking saved PID matches, child processes and timeline events.
+- A timeline with date, PID and source filters, activity bars and links to the original rows.
+- Case and workspace notes, tagged bookmarks, pinned findings and Markdown export.
 - Pipelines for processing plugin output and searching strings in an image.
 - A run history, extracted-file access and case export.
 - English, Russian, Simplified Chinese, Spanish, German and French interfaces.
 - Light and dark themes.
 
 Windows is the desktop target. Analysis support for Windows, Linux and macOS images depends on the bundled Volatility plugins, image format and available kernel data. Compressed AVML images require an external compatible Snappy library.
+
+## Video walkthrough
+
+[<img src="https://serrr666.github.io/volati-elite/assets/walkthrough.jpg" width="480" alt="Watch Memory forensics with Volati Elite">](https://serrr666.github.io/volati-elite/#walkthrough)
+
+[Watch the walkthrough (1:22)](https://serrr666.github.io/volati-elite/#walkthrough) · [Download MP4 (60 MB)](https://serrr666.github.io/volati-elite/assets/volati-elite-walkthrough.mp4)
+
+Follow a process from its parent in `PsTree` to a matching connection in `NetScan`. See how to save findings, run plugins in batches and check the timeline.
 
 ## Example memory analysis
 

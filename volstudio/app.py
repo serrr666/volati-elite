@@ -18,7 +18,7 @@ from typing import Annotated, Literal
 from anyio import to_thread
 from fastapi import FastAPI, HTTPException, Path as PathParameter, Request, UploadFile, Query
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, ConfigDict
 
@@ -26,6 +26,7 @@ from . import __version__, catalog, db, run_deletion, runner
 from .artifact_hashes import ArtifactChanged, artifact_digests
 from .artifact_files import path_in_run, recorded_listing
 from .pipeline import PipelineInput
+from .report_notes import html_observations, markdown_report
 from . import result_filters
 from .evidence import evidence_stamp, read_guard, verified_stamp
 from .security import API_TOKEN,TOKEN_HEADER,authenticated
@@ -100,10 +101,52 @@ class BatchInput(BaseModel):
     runs: list[RunInput] = Field(min_length=1,max_length=50)
 
 
+class BatchProfileInput(BatchInput):
+    name: str = Field(min_length=1, max_length=80)
+
+    @field_validator('name', mode='before')
+    @classmethod
+    def trim_name(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
+class QueueMove(BaseModel):
+    direction: Literal['up', 'down']
+    neighbor_id: str
+
+
+class QueueCancel(BaseModel):
+    scope: Literal['pending', 'all']
+    ids: list[str] = Field(min_length=1)
+
+
+LabelColor = Literal["", "red", "amber", "green", "blue", "violet"]
+
+
+class ObservationDraft(BaseModel):
+    note: str = Field(max_length=20000)
+    tags: str = Field(default="", max_length=2048)
+    color: LabelColor = ""
+    pinned: bool = False
+
+
 class BookmarkInput(BaseModel):
     run_id: str
     row_idx: int = Field(ge=0, le=SQLITE_INTEGER_MAX)
     note: str = Field(default="", max_length=20000)
+    tags: list[Annotated[str, Field(min_length=1, max_length=48)]] = Field(default_factory=list, max_length=32)
+    color: LabelColor = ""
+    pinned: bool = False
+
+    @field_validator("tags")
+    @classmethod
+    def valid_tags(cls, values):
+        unique = {}
+        for tag in values:
+            if not re.fullmatch(r"[\w-]+(?:/[\w-]+)*", tag):
+                raise ValueError("Invalid tag")
+            unique.setdefault(tag.casefold(), tag)
+        return list(unique.values())
 
 
 class NoteDraftInput(BaseModel):
@@ -210,16 +253,39 @@ def save_workspace_draft(value:NoteDraftInput):
 def workspace_activity():
     query='SELECT r.*,c.name AS case_name FROM runs r JOIN cases c ON c.id=r.case_id '
     return {'runs':[db.serialize_run(r) for r in db.all_rows(query+'ORDER BY r.created DESC,r.id DESC LIMIT 100')],
-            'active':[db.serialize_run(r) for r in db.all_rows(query+"WHERE r.status IN ('queued','running','indexing') ORDER BY r.created,r.id")],
+            'active':[db.serialize_run(r) for r in db.all_rows(query+f"WHERE r.status IN ('queued','running','indexing') ORDER BY r.status='queued', {runner.QUEUE_ORDER}")],
             'completed_runs':db.one("SELECT COUNT(*) n FROM runs WHERE status='completed'")['n'],
             'total_runs':db.one('SELECT COUNT(*) n FROM runs')['n']}
 
 
+@app.post('/api/queue/{run_id}/move')
+def move_pending(run_id: str, move: QueueMove):
+    if not runner.move_pending(run_id, move.neighbor_id, move.direction):
+        raise HTTPException(409, 'Queue changed')
+    return {'ok': True}
+
+
+@app.post('/api/queue/cancel')
+def cancel_queue(request: QueueCancel):
+    return {'cancelled': runner.cancel_many(request.ids, pending_only=request.scope == 'pending')}
+
+
 @app.get('/api/workspace/pulse')
-def workspace_pulse():
-    return db.one("""SELECT revision,EXISTS(SELECT 1 FROM runs WHERE status IN ('queued','running','indexing'))
-        OR EXISTS(SELECT 1 FROM cases WHERE hash_status='pending' OR detect_status IN ('banners','windows','queued')) AS busy
-        FROM workspace_revision WHERE id=1""")
+def workspace_pulse(case_id: str = ''):
+    with db.connection() as conn:
+        conn.execute("BEGIN")
+        pulse = dict(conn.execute("""SELECT revision,
+            EXISTS(SELECT 1 FROM runs WHERE status IN ('queued','running','indexing'))
+            OR EXISTS(SELECT 1 FROM cases WHERE hash_status='pending' OR detect_status IN ('banners','windows','queued')) AS busy
+            FROM workspace_revision WHERE id=1""").fetchone())
+        changes = dict(conn.execute("SELECT scope,rev FROM view_revisions WHERE scope IN ('cases','activity',?,?)",
+                                    ('runs:'+case_id, 'bookmarks:'+case_id)))
+        pulse['versions'] = {key: changes.get(key + (':'+case_id if key in ('runs','bookmarks') else ''), 0)
+                             for key in ('cases','activity','runs','bookmarks')}
+        pulse['live'] = [dict(row) for row in conn.execute(
+            "SELECT id,case_id,status,progress,message,row_count,memory_peak_bytes,memory_budget_mb "
+            "FROM runs WHERE status IN ('running','indexing')")] if pulse['busy'] else []
+        return pulse
 
 
 @app.get("/api/health")
@@ -354,6 +420,9 @@ def restart_detection(case_id):
     case=case_or_404(case_id)
     if case['kind']=='demo':
         raise HTTPException(409,'The training case has no source file')
+    if case['hash_status'] != 'complete':
+        raise HTTPException(409, 'Не удалось проверить SHA-256 образа. Создайте кейс повторно.'
+                            if case['hash_status']=='failed' else 'Дождитесь проверки SHA-256 образа.')
     with runner.PROCESS_LOCK:
         if db.one("SELECT id FROM runs WHERE case_id=? AND purpose LIKE 'detection%' AND status IN ('queued','running','indexing')",(case_id,)):
             raise HTTPException(409,'Image identification is already in progress')
@@ -460,6 +529,59 @@ def enqueue_many(case_id, values):
 
 def enqueue(case_id,values):
     return enqueue_many(case_id,[values])[0]
+
+
+@app.get('/api/batch-profiles')
+def batch_profiles():
+    rows = db.all_rows("SELECT value FROM settings WHERE key GLOB 'batch-profile:*'")
+    return sorted((json.loads(row['value']) for row in rows), key=lambda profile: profile['name'].casefold())
+
+
+def save_batch_profile(values, profile_id=None):
+    inventory = catalog.CATALOG
+    platforms = set()
+    seen = set()
+    for run in values.runs:
+        plugin = catalog.get_plugin(run.plugin, inventory)
+        if not plugin or run.plugin in seen:
+            raise HTTPException(422, 'Missing or duplicate plugin')
+        seen.add(run.plugin)
+        if plugin['os'] != 'generic':
+            platforms.add(plugin['os'])
+        try:
+            catalog.validate_params(plugin, run.params)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(422, f'{run.plugin} · {exc}')
+    if len(platforms) > 1:
+        raise HTTPException(422, 'Mixed plugin operating systems')
+    # Keep input strings (including wide hex offsets) exactly as entered.
+    profile = {**values.model_dump(), 'id': profile_id or uuid.uuid4().hex, 'os': next(iter(platforms), 'generic')}
+    key = 'batch-profile:' + profile['id']
+    with db.connection() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        if profile_id and not connection.execute('SELECT 1 FROM settings WHERE key=?', (key,)).fetchone():
+            raise HTTPException(404, 'Profile not found')
+        if connection.execute("""SELECT 1 FROM settings WHERE key GLOB 'batch-profile:*' AND key<>?
+                                 AND studio_casefold(json_extract(value,'$.name'))=?""", (key,values.name.casefold())).fetchone():
+            raise HTTPException(409, 'Profile name already exists')
+        connection.execute('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)', (key,json.dumps(profile)))
+    return profile
+
+
+@app.post('/api/batch-profiles', status_code=201)
+def create_batch_profile(values: BatchProfileInput):
+    return save_batch_profile(values)
+
+
+@app.put('/api/batch-profiles/{profile_id}')
+def update_batch_profile(profile_id: str, values: BatchProfileInput):
+    return save_batch_profile(values, profile_id)
+
+
+@app.delete('/api/batch-profiles/{profile_id}')
+def delete_batch_profile(profile_id: str):
+    db.execute('DELETE FROM settings WHERE key=?', ('batch-profile:' + profile_id,))
+    return {'ok': True}
 
 
 @app.post('/api/cases/{case_id}/runs/batch',status_code=201)
@@ -591,11 +713,20 @@ def column_values(run_id:str,column:str,q:str='',filters:str='',search:str='',of
 @app.get('/api/runs/{run_id}/rows')
 def result_rows(run_id:str,offset:ResultOffset=0,limit:int=100,q:str='',sort:str='',direction:Literal['asc','desc']='asc',filters:str='',display:bool=False):
     run=run_or_404(run_id);columns=json.loads(run['columns_json'])
-    where,args=result_filters.predicate(run_id,columns,q,filters)
     offset,limit=max(0,offset),min(200,max(1,limit))
-    join,order,sort_args=result_filters.ordering(columns,sort,direction)
-    count=run['row_count'] if not q and not filters and run['status']=='completed' else db.one('SELECT COUNT(*) n FROM result_rows WHERE '+where,args)['n']
-    data=db.all_rows('SELECT result_rows.* FROM result_rows'+join+' WHERE '+where+' ORDER BY '+order+' LIMIT ? OFFSET ?',[*sort_args,*args,limit,offset])
+    if q or filters or sort:
+        from .result_pages import filtered_page
+        count,data=filtered_page(run,columns,q,filters,sort,direction,offset,limit)
+    else:
+        count=run['row_count'] if run['status']=='completed' else db.one('SELECT COUNT(*) n FROM result_rows WHERE run_id=?',(run_id,))['n']
+        # Seek from the closer end of a completed table. Preserve sparse
+        # indices and the original ascending order even on a partial last page.
+        if run["status"]=='completed' and offset > count//2:
+            take=min(limit,max(0,count-offset))
+            data=db.all_rows('SELECT * FROM result_rows WHERE run_id=? ORDER BY idx DESC LIMIT ? OFFSET ?',
+                             (run_id,take,max(0,count-offset-take)))[::-1] if take else []
+        else:
+            data=db.all_rows('SELECT * FROM result_rows WHERE run_id=? ORDER BY idx LIMIT ? OFFSET ?',(run_id,limit,offset))
     return {'rows':[{'index':r['idx'],'depth':r['depth'],'data':db.row_data(r['data'],display)} for r in data],'columns':columns,'total':count,'offset':offset}
 
 
@@ -614,11 +745,21 @@ def row_json(run_id: str, row_idx: ResultIndex):
 
 
 @app.get('/api/cases/{case_id}/result-search')
-def case_result_search(case_id: str, q: str = Query(max_length=500), cursor: str = Query(default='', max_length=256)):
+def case_result_search(case_id: str, q: str = Query(max_length=500), cursor: str = Query(default='', max_length=256), extended: bool = False):
     case_or_404(case_id)
     if not q.strip():
         return {'matches': [], 'next_cursor': None}
-    return result_filters.search_case(db, case_id, q.strip(), cursor)
+    return result_filters.search_case(db, case_id, q.strip(), cursor, extended=extended)
+
+
+@app.get('/api/cases/{case_id}/process/{pid}')
+def process_card(case_id: str, pid: Annotated[int, PathParameter(ge=0, le=2**53-1)],
+                 run_id: str = '', children: bool = False, offset: int = Query(0, ge=0)):
+    from .process_card import related
+    case_or_404(case_id)
+    if run_id and run_or_404(run_id)['case_id'] != case_id:
+        raise HTTPException(404, 'Run not found in this case')
+    return related(case_id, pid, run_id, children, offset)
 
 
 def filescan_address(value):
@@ -851,13 +992,53 @@ def export(run_id: str, format: str = "csv",q:str="",filters:str="",sort:str="",
     return StreamingResponse(stream(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{title}.csv"'})
 
 
+def saved_observation(connection, key):
+    row = connection.execute("""
+        SELECT b.note,l.tags,l.color,l.pinned FROM runs r
+        JOIN result_rows d ON d.run_id=r.id
+        LEFT JOIN bookmarks b ON b.run_id=d.run_id AND b.row_idx=d.idx
+        LEFT JOIN bookmark_labels l ON l.bookmark_id=b.id
+        WHERE r.case_id=? AND r.id=? AND d.idx=?""", key).fetchone()
+    if row is None:
+        raise HTTPException(404, "Row not found in this case")
+    return ObservationDraft(note=row["note"] or "", tags=", ".join(json.loads(row["tags"] or "[]")),
+                            pinned=bool(row["pinned"]), color=row["color"] or "")
+
+
+@app.get("/api/cases/{case_id}/runs/{run_id}/rows/{row_idx}/draft")
+def observation_draft(case_id: str, run_id: str, row_idx: ResultIndex):
+    key = (case_id, run_id, row_idx)
+    with db.connection() as connection:
+        connection.execute("BEGIN")
+        saved = saved_observation(connection, key)
+        draft = connection.execute(
+            "SELECT draft FROM observation_drafts WHERE case_id=? AND run_id=? AND row_idx=?", key).fetchone()
+    return {"saved": saved, "draft": json.loads(draft["draft"]) if draft else None}
+
+
+@app.put("/api/cases/{case_id}/runs/{run_id}/rows/{row_idx}/draft")
+def write_observation_draft(case_id: str, run_id: str, row_idx: ResultIndex, value: ObservationDraft):
+    key = (case_id, run_id, row_idx)
+    with db.connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if value == saved_observation(connection, key):
+            connection.execute("DELETE FROM observation_drafts WHERE case_id=? AND run_id=? AND row_idx=?", key)
+        else:
+            connection.execute("INSERT OR REPLACE INTO observation_drafts VALUES (?,?,?,?)",
+                               (*key, value.model_dump_json()))
+    return {"ok": True}
+
+
 @app.get("/api/cases/{case_id}/bookmarks")
 def bookmarks(case_id: str, display: bool = False):
     case_or_404(case_id)
-    rows = db.all_rows("""SELECT b.*,r.plugin,d.data FROM bookmarks b JOIN runs r ON r.id=b.run_id
+    rows = db.all_rows("""SELECT b.*,r.plugin,COALESCE(r.started,r.created) AS run_time,d.data,
+                        l.tags,l.color,l.pinned FROM bookmarks b JOIN runs r ON r.id=b.run_id
                         JOIN result_rows d ON d.run_id=b.run_id AND d.idx=b.row_idx
-                        WHERE b.case_id=? ORDER BY b.created DESC""", (case_id,))
-    return [{**r, "data": db.row_data(r["data"],display)} for r in rows]
+                        LEFT JOIN bookmark_labels l ON l.bookmark_id=b.id
+                        WHERE b.case_id=? ORDER BY COALESCE(l.pinned,0) DESC,b.created DESC""", (case_id,))
+    return [{**r, "data": db.row_data(r["data"],display), "tags": json.loads(r["tags"] or "[]"),
+             "color": r["color"] or "", "pinned": bool(r["pinned"])} for r in rows]
 
 
 @app.post("/api/cases/{case_id}/bookmarks", status_code=201)
@@ -876,6 +1057,20 @@ def bookmark(case_id: str, values: BookmarkInput):
                (uuid.uuid4().hex[:16], values.note, db.now(), values.run_id, values.row_idx, case_id, "note" in values.model_fields_set))
         if saved.rowcount == 0:
             raise HTTPException(404, "Row not found")
+        fields = values.model_fields_set
+        if fields & {"tags", "pinned", "color"}:
+            connection.execute("""INSERT INTO bookmark_labels(bookmark_id,tags,color,pinned)
+                SELECT id,?,?,? FROM bookmarks WHERE run_id=? AND row_idx=?
+                ON CONFLICT(bookmark_id) DO UPDATE SET
+                    tags=CASE WHEN ? THEN excluded.tags ELSE bookmark_labels.tags END,
+                    color=CASE WHEN ? THEN excluded.color ELSE bookmark_labels.color END,
+                    pinned=CASE WHEN ? THEN excluded.pinned ELSE bookmark_labels.pinned END""",
+                (json.dumps(values.tags), values.color, values.pinned, values.run_id, values.row_idx,
+                 "tags" in fields, "color" in fields, "pinned" in fields))
+        # A quick bookmark or pin must leave any uncommitted observation intact.
+        if "note" in fields:
+            connection.execute("DELETE FROM observation_drafts WHERE case_id=? AND run_id=? AND row_idx=?",
+                               (case_id, values.run_id, values.row_idx))
     return {"ok": True}
 
 
@@ -885,6 +1080,13 @@ def delete_bookmark(bookmark_id: str):
     return {"ok": True}
 
 
+@app.get("/api/cases/{case_id}/report.md", response_class=PlainTextResponse)
+def case_markdown(case_id: str):
+    content = markdown_report(case_or_404(case_id), runs(case_id), bookmarks(case_id), db.now(), __version__)
+    return PlainTextResponse(content, media_type="text/markdown",
+                             headers={"Content-Disposition": f'attachment; filename="case-{case_id}.md"'})
+
+
 @app.get("/api/cases/{case_id}/report", response_class=HTMLResponse)
 def report(case_id: str):
     case = case_or_404(case_id)
@@ -892,28 +1094,38 @@ def report(case_id: str):
     saved = bookmarks(case_id)
     esc = lambda v: html.escape(str(v if v is not None else ""))
     rows = "".join(f"<tr><td>{esc(r['plugin'])}</td><td>{esc(r['status'] + (' · PARTIAL (row limit)' if r.get('pipeline_summary',{}).get('limit_reached') else ''))}</td><td>{r['row_count']}</td><td>{esc(r['started'])}</td></tr>" for r in jobs)
-    findings = "".join(f"<article><h3>{esc(b['plugin'])} · row {b['row_idx']+1}</h3><p>{esc(b['note'])}</p><pre>{esc(json.dumps(b['data'],ensure_ascii=False,indent=2))}</pre></article>" for b in saved)
-    provenance = "".join(f"<details><summary>{esc(r['plugin'])} · {esc(r['id'])}</summary><pre>{esc(r['command'])}\n\nParameters: {esc(json.dumps(r['params'],ensure_ascii=False,indent=2))}\nWorker argv: {esc(r.get('worker_command',''))}\nPipeline summary: {esc(json.dumps(r.get('pipeline_summary',{}),ensure_ascii=False))}</pre><p>Studio used: {esc(r.get('studio_version') or 'not recorded (legacy or not started)')}<br>Studio EXE SHA-256: {esc(r.get('studio_sha256') or 'not recorded (source, legacy or not started)')}<br>Engine: {esc(r['engine_version'])} · SHA-256: {esc(r['input_sha256'])} · Offline: {r['offline']}</p></details>" for r in jobs)
+    notes, findings = html_observations(case, saved)
+    provenance = "".join(f"<details id=\"run-{esc(r['id'])}\"><summary>{esc(r['plugin'])} · {esc(r['id'])}</summary><pre>{esc(r['command'])}\n\nParameters: {esc(json.dumps(r['params'],ensure_ascii=False,indent=2))}\nWorker argv: {esc(r.get('worker_command',''))}\nPipeline summary: {esc(json.dumps(r.get('pipeline_summary',{}),ensure_ascii=False))}</pre><p>Studio used: {esc(r.get('studio_version') or 'not recorded (legacy or not started)')}<br>Studio EXE SHA-256: {esc(r.get('studio_sha256') or 'not recorded (source, legacy or not started)')}<br>Engine: {esc(r['engine_version'])} · SHA-256: {esc(r['input_sha256'])} · Offline: {r['offline']}</p></details>" for r in jobs)
     content = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{esc(case['name'])} · Volati Elite</title>
     <style>body{{font:15px/1.6 system-ui;max-width:1100px;margin:60px auto;padding:0 30px;color:#18212e}}h1{{letter-spacing:-1px;overflow-wrap:anywhere}}p{{overflow-wrap:anywhere}}.brand{{color:#d96c2e;font-weight:800}}table{{width:100%;border-collapse:collapse}}td,th{{text-align:left;border-bottom:1px solid #ddd;padding:12px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f5f7;padding:18px;border-radius:8px}}article{{border:1px solid #ddd;padding:20px;margin:20px 0;border-radius:12px}}.demo{{background:#fff1dd;padding:15px}}@media print{{body{{margin:0}}details{{display:block}}}}</style>
     </head><body><div class="brand">VOLATI ELITE / CASE REPORT</div><h1>{esc(case['name'])}</h1>
     {'<p class="demo">SYNTHETIC DEMONSTRATION. No memory image was analysed.</p>' if case['kind']=='demo' else ''}
     <p>Generated: {esc(db.now())} · Report generated by Studio {esc(__version__)} · Times retain UTC offsets.</p><p>Image: {esc(case['path'])}<br>SHA-256: {esc(case['sha256'])}<br>Hash status: {esc(case['hash_status'])}</p>
-    <h2>Analyst notes</h2><pre>{esc(case['notes'])}</pre><h2>Plugin runs</h2><table><tr><th>Plugin</th><th>Status</th><th>Rows</th><th>Started (UTC)</th></tr>{rows}</table>
+    <h2>Analyst notes</h2><pre>{notes}</pre><h2>Plugin runs</h2><table><tr><th>Plugin</th><th>Status</th><th>Rows</th><th>Started (UTC)</th></tr>{rows}</table>
     <h2>Bookmarked observations</h2>{findings or '<p>No observations bookmarked.</p>'}<h2>Execution provenance</h2>{provenance}
     <p>Independent interface powered by Volatility 3. Plugin output and analyst interpretations are distinct. An empty result does not establish absence of malicious activity.</p></body></html>"""
     return HTMLResponse(content, headers={"Content-Disposition": f'attachment; filename="case-{case_id}.html"'})
 
 
 @app.get("/api/cases/{case_id}/timeline")
-def timeline(case_id: str,offset: int=Query(default=0,ge=0,le=SQLITE_INTEGER_MAX),limit: int=Query(default=100,ge=1,le=500),q: str=Query(default='',max_length=512),scope: Literal['all','latest']='all',run_id: str=Query(default='',max_length=64),display: bool=False):
+def timeline(
+    case_id: str,
+    offset: int = Query(default=0, ge=0, le=SQLITE_INTEGER_MAX),
+    limit: int = Query(default=100, ge=1, le=500),
+    q: str = Query(default='', max_length=512),
+    scope: Literal['all', 'latest', 'analysis'] = 'all',
+    run_id: list[str] | None = Query(default=None),
+    display: bool = False,
+    start: str = Query(default='', max_length=40),
+    end: str = Query(default='', max_length=40),
+    pid: str | None = Query(default=None, pattern=r'^[0-9]{1,10}$'),
+    deduplicate: bool = False,
+    histogram: bool = False,
+):
     case_or_404(case_id)
-    if run_id:
-        if scope!='all':raise HTTPException(422,'Choose a run or the latest-runs view, not both')
-        run=run_or_404(run_id)
-        if run['case_id']!=case_id or run['status']!='completed':raise HTTPException(404,'Completed run not found in this case')
     from .timeline import page
-    return page(case_id,offset,limit,q,scope,run_id,display=display)
+    return page(case_id, offset, limit, q, scope, run_id, display, start=start, end=end,
+                pid=pid, deduplicate=deduplicate, histogram=histogram)
 
 
 @app.post("/api/demo", status_code=201)

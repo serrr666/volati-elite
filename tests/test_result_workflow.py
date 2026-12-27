@@ -484,3 +484,79 @@ def test_out_of_range_sqlite_pagination_is_rejected(client):
         assert client.get(path).status_code == 422
     assert client.post('/api/cases/case/bookmarks', json={'run_id': 'pagination', 'row_idx': beyond_sqlite}).status_code == 422
     assert client.get(f'/api/runs/pagination/rows?offset={beyond_sqlite-1}').json()['rows'] == []
+
+
+def test_process_card_matches_exact_pid_and_keeps_lifetimes_on_page_two(client):
+    insert_run('processes','windows.pslist.PsList')
+    start='2026-01-02T00:00:00Z'
+    insert_row('processes',{'PID':42,'PPID':4,'CreateTime':start})
+    db.execute('INSERT INTO result_rows VALUES(?,1,0,?)',('processes',json.dumps({'PID':142,'PPID':42})))
+    db.update_run('processes',row_count=2,columns_json='["PID","PPID","CreateTime"]')
+    insert_run('net','windows.netscan.NetScan')
+    for idx in range(13):
+        db.execute('INSERT INTO result_rows VALUES(?,?,0,?)',('net',idx,json.dumps(
+            {'PID':'42','Created':'2026-01-01T22:00:00Z' if idx==12 else start})))
+    db.update_run('net',row_count=13,columns_json='["PID","Created"]')
+    path='/api/cases/case/process/42'
+    card=client.get(path).json()
+    assert {(g['run'],g['children'],g['total']) for g in card['groups']} == {
+        ('processes',False,1),('processes',True,1),('net',False,13)}
+    net=next(g for g in card['groups'] if g['run']=='net')
+    assert len(net['rows'])==12 and not any(r['outside'] for r in net['rows'])
+    more=client.get(path+'?run_id=net&offset=12').json()['groups']
+    assert len(more)==1 and more[0]['rows'][0]['outside']
+    assert client.get(path.replace('case/','absent/')).status_code==404
+    assert client.get(path+'?offset=-1').status_code==422
+
+
+def test_recover_stuck_detection_after_failed_hash(client):
+    db.execute("UPDATE cases SET kind='evidence',hash_status='failed',detect_status='banners' WHERE id='case'")
+    insert_run('stuck','banners.Banners',status='queued')
+    db.update_run('stuck',purpose='detection_banners')
+    db.init()
+    assert client.post('/api/cases/case/detect').status_code==409
+    assert db.one("SELECT detect_status,notes FROM cases WHERE id='case'") == {
+        'detect_status':'unknown','notes':'keep notes'}
+    assert db.one("SELECT status FROM runs WHERE id='stuck'")['status']=='failed'
+    assert not db.one("SELECT id FROM runs WHERE status='queued'")
+
+
+def test_search_resume_counts_each_scanned_row_once_across_jobs(client):
+    for run_id, count, text in [('last',1,'hit'),('middle',70,'miss'),('first',50,'hit')]:
+        insert_run(run_id,'windows.pslist.PsList')
+        db.update_run(run_id,row_count=count,columns_json='["Name"]')
+        with db.connection() as conn:
+            conn.executemany('INSERT INTO result_rows VALUES(?,?,0,?)',
+                [(run_id,i,json.dumps({'Name':text})) for i in range(count)])
+    endpoint='/api/cases/case/result-search'
+    first=client.get(endpoint,params={'q':'hit','extended':True}).json()
+    second=client.get(endpoint,params={'q':'hit','extended':True,'cursor':first['next_cursor']}).json()
+    assert len(first['matches'])==50 and len(second['matches'])==1
+    assert first['scanned']+second['scanned']==121 and not second['next_cursor']
+
+
+def test_search_fallback_for_json_escapes_and_float_spellings():
+    assert db.contains_value(r'{"path":"file:\/\/data"}','file://data')
+    assert db.contains_value(r'{"v":"\u0031\u0032\u0033"}','123')
+    assert db.contains_value('{"v":1e4}','10000')
+    assert db.contains_value('{"v": 1.23456789012345678}','4567')
+    assert not db.contains_value('{"123":"ABC"}','123')
+    assert db.unlikely_match('{"PID":321,"path":"файл"}','1000')
+
+
+def test_reverse_paging_and_exact_sort_cache(client):
+    values=['Abc','abc','a','0x100','0x20','0x00020','ab\0c','ABC','ß','ss','汉字','Abc','a\0']
+    indices=[2*i+1 for i in range(len(values))]
+    insert_run('textsort','test.rows')
+    db.update_run('textsort',row_count=len(values),columns_json='["Name"]')
+    with db.connection() as conn:
+        conn.executemany('INSERT INTO result_rows VALUES(?,?,0,?)',
+            [('textsort',i,json.dumps({'Name':v})) for i,v in zip(indices,values)])
+    for offset in (0,6,7,9,11,13,14):
+        rows=client.get('/api/runs/textsort/rows',params={'offset':offset,'limit':3}).json()['rows']
+        assert [row['index'] for row in rows]==indices[offset:offset+3]
+    for reverse in [False,True]:
+        expected=sorted(zip(indices,values), key=lambda x: (0,int(x[1],16)) if x[1].startswith('0x') else (1,x[1].casefold(),x[1]), reverse=reverse)
+        for offset in [0,5,10]:
+            rows=client.get('/api/runs/textsort/rows',params={'sort':'Name','direction':'desc' if reverse else 'asc','offset':offset,'limit':5}).json()['rows']
+            assert [r['index'] for r in rows]==[x[0] for x in expected[offset:offset+5]]

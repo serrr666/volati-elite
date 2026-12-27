@@ -1,12 +1,13 @@
 import {useEffect, useRef, useState} from 'react';
 import {ArrowUpRight, Search} from 'lucide-react';
 import {api, time} from './api';
+import {label} from './reviewLabels';
 import {Dialog} from './Dialog';
 import {tr} from './i18n';
 import './CaseResultSearch.css';
 
 type Match = {run_id:string; plugin:string; created:string; index:number; column:string; preview:string; context:string};
-type Page = {matches:Match[]; next_cursor:string|null};
+type Page = {scanned?:number;matches:Match[]; next_cursor:string|null};
 
 export function CaseResultSearch({caseId, initialQuery, rememberQuery, close, openRow}: {
     caseId:string;
@@ -18,6 +19,7 @@ export function CaseResultSearch({caseId, initialQuery, rememberQuery, close, op
     const [input, setInput] = useState(initialQuery);
     const [matches, setMatches] = useState<Match[]>([]);
     const [cursor, setCursor] = useState<string|null>(null);
+    const [scanned,setScanned]=useState(0),[paused,setPaused]=useState(false);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
     const query = input.trim();
@@ -29,16 +31,19 @@ export function CaseResultSearch({caseId, initialQuery, rememberQuery, close, op
         const controller = new AbortController();
         request.current?.abort();
         request.current = controller;
-        setLoading(true);
+        setPaused(false);setLoading(true);
         setError('');
         try {
             let page:Page;
             let position = from;
             // Do not show an empty page while there are still rows to scan.
             do {
-                const args = new URLSearchParams({q:query, cursor:position??''});
+                const args = new URLSearchParams({q:query, cursor:position??'',extended:'true'});
                 page = await api<Page>(`/cases/${caseId}/result-search?${args}`,{signal:controller.signal});
+                if(controller.signal.aborted)return;
                 position = page.next_cursor;
+                setCursor(position);
+                setScanned(n=>n+(page.scanned??page.matches.length));
             } while (!page.matches.length && position && !controller.signal.aborted);
             if (controller.signal.aborted) return;
             setMatches(previous => from ? [...previous,...page.matches] : page.matches);
@@ -51,7 +56,7 @@ export function CaseResultSearch({caseId, initialQuery, rememberQuery, close, op
     }
 
     useEffect(() => {
-        setMatches([]);
+        setScanned(0);setPaused(false);setMatches([]);
         setCursor(null);
         setError('');
         setLoading(Boolean(query));
@@ -73,11 +78,15 @@ export function CaseResultSearch({caseId, initialQuery, rememberQuery, close, op
                         <ArrowUpRight size={15}/>
                     </button>
                 </div>)}
-                {loading && <p role="status">{tr('Ищем в сохранённых результатах…')}</p>}
+                {(loading||paused||scanned>0)&&<div className="case-search-progress">
+                    <span role="status">{scanned?label('scanned')+' · '+scanned.toLocaleString():loading?tr('Ищем в сохранённых результатах…'):''}</span>
+                    {loading&&request.current&&!request.current.signal.aborted&&<button className="text-button" onClick={()=>{request.current?.abort();setPaused(true);setLoading(false)}}>{label('stop')}</button>}
+                    {paused&&<button className="text-button" onClick={()=>void scan(query,cursor)}>{label('resume')}</button>}
+                </div>}
                 {error && <div role="alert"><p>{tr(error)}</p><button className="text-button" onClick={()=>void scan(query,cursor)}>{tr('Повторить')}</button></div>}
-                {!loading && !error && !matches.length &&
+                {!paused && !loading && !error && !matches.length &&
                     <p className="muted">{query ? tr('Ничего не найдено') : tr('Поиск по завершённым запускам текущего кейса.')}</p>}
-                {cursor && !error && <button className="button secondary" disabled={loading} onClick={()=>void scan(query,cursor)}>{tr('Показать ещё')}</button>}
+                {!paused && cursor && !error && <button className="button secondary" disabled={loading} onClick={()=>void scan(query,cursor)}>{tr('Показать ещё')}</button>}
             </div>
         </div>
     </Dialog>;

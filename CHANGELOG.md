@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0
+
+- Open a PID in the row inspector to review saved process records, child processes and related rows. Check timestamps and PID reuse warnings before drawing conclusions.
+- Filter the timeline by PID, time window and source. Follow events back to the original results. A filtered rerun no longer hides the full analysis by default.
+- Save plugin selections and parameters as reusable profiles. Reorder pending jobs, cancel work or retry from the queue.
+- Pin and tag observations, add color labels, follow note links and export notes as Markdown. Preserve draft notes when closing the inspector with Escape.
+- Try a sample case from Home. Keep source runs identifiable in exported reports.
+- Reduce requests during analysis and cache filtered result positions for faster paging. Speed up text sorting, numeric searches and navigation near the end of large tables.
+- Fix case search progress across pages and keep large groups of observations responsive.
+- Recover identification jobs left waiting after failed image verification. Correct manual OS selection messages and detection log links.
+
 ## 1.0.0
 
 - First stable Volati Elite release for Windows x64.

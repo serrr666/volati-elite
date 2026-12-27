@@ -13,7 +13,9 @@ TOKEN = "studio_filter_token(coalesce(j.type,'missing')||':'||coalesce(("+SPELLI
 # Newer renderers store large integers as decimal strings. Older cases may
 # contain actual JSON integers exceeding SQLite's signed 64-bit range.
 WIDE_TEXT = "j.type='text' AND length(j.value)>=16 AND (j.value GLOB '[0-9]*' OR j.value GLOB '-[0-9]*')"
-VALUE_ORDER = f"CASE WHEN {WIDE_TEXT} THEN coalesce(studio_wide_integer(j.value),j.value) WHEN {BIG} THEN CAST(j.value AS REAL) ELSE j.value END COLLATE studio_text"
+VALUE_ORDER = f"""CASE WHEN {WIDE_TEXT} THEN coalesce(studio_wide_integer(j.value),studio_text_sort_key(j.value))
+    WHEN {BIG} THEN CAST(j.value AS REAL)
+    WHEN typeof(j.value)='text' THEN studio_text_sort_key(j.value) ELSE j.value END"""
 TIE_ORDER = f"""CASE WHEN (j.type IN ('integer','real') AND (j.value>9007199254740991 OR j.value< -9007199254740991))
     OR ({WIDE_TEXT} AND studio_wide_integer(j.value) IS NOT NULL)
     THEN studio_wide_order_key(result_rows.data,j.key) END"""
@@ -111,7 +113,7 @@ def match_context(row, matched_column):
     return ' · '.join(pieces)
 
 
-def search_case(db, case_id, query, cursor):
+def search_case(db, case_id, query, cursor, *, extended=False):
     """Scan a bounded range of saved rows per request, in stable run and row order."""
     try:
         boundary = json.loads(cursor) if cursor else None
@@ -123,7 +125,9 @@ def search_case(db, case_id, query, cursor):
         raise HTTPException(422, 'Invalid search cursor') from None
 
     limit = 50
-    budget = 3000
+    budget = 24000 if extended else 3000
+    scanned = 0
+    remaining_bytes = 12 * 1024 * 1024
     matches = []
     needle = query.casefold()
     # Resume even when a run was removed between requests. The boundary cannot
@@ -138,24 +142,34 @@ def search_case(db, case_id, query, cursor):
         # the data between the run lookup and its row reads.
         conn.execute('BEGIN')
         runs = conn.execute('SELECT id,plugin,created FROM runs WHERE '+where+' ORDER BY created DESC,id DESC', args)
+        previous_run = None
+        previous_index = -1
         for run in runs:
             after = boundary[2] if boundary and [run['created'],run['id']] == boundary[:2] else -1
             rows = conn.execute('SELECT idx,data FROM result_rows WHERE run_id=? AND idx>? ORDER BY idx LIMIT ?',
                                 (run['id'], after, budget+1))
             for row in rows:
                 budget -= 1
-                data = json.loads(row['data'])
-                match = matching_preview(data, needle)
+                scanned += 1
+                encoded = row['data']
+                if extended:
+                    remaining_bytes -= len(encoded)
+                match = None
+                if not db.unlikely_match(encoded, needle):
+                    data = json.loads(encoded)
+                    match = matching_preview(data, needle)
                 if match is not None:
                     if len(matches) == limit:
-                        previous = matches[-1]
-                        return {'matches':matches, 'next_cursor':json.dumps([
-                            previous['created'],previous['run_id'],previous['index']])}
+                        # Resume just before the unreturned match. Rows between
+                        # hits 50 and 51 have already been counted and scanned.
+                        checkpoint = [previous_run['created'],previous_run['id'],previous_index]
+                        return {'matches':matches, 'scanned':scanned-1, 'next_cursor':json.dumps(checkpoint)}
                     column, preview = match
                     matches.append({'run_id':run['id'], 'plugin':run['plugin'], 'created':run['created'],
                                     'index':row['idx'], 'column':column, 'preview':preview,
                                     'context':match_context(data,column)})
-                if not budget:
+                previous_run,previous_index = run,row['idx']
+                if not budget or remaining_bytes <= 0:
                     remaining = next(rows,None) is not None or next(runs,None) is not None
-                    return {'matches':matches, 'next_cursor':json.dumps([run['created'],run['id'],row['idx']]) if remaining else None}
-    return {'matches':matches, 'next_cursor':None}
+                    return {'matches':matches, 'scanned':scanned, 'next_cursor':json.dumps([run['created'],run['id'],row['idx']]) if remaining else None}
+    return {'matches':matches, 'scanned':scanned, 'next_cursor':None}

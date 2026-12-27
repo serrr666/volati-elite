@@ -17,15 +17,15 @@ DATA = Path(os.environ.get("VOLSTUDIO_DATA", Path(__file__).resolve().parent.par
 LOCK = threading.RLock()
 
 
-def compare_text(left, right):
-    # Volatility renders addresses as hexadecimal strings. Lexical order puts
-    # 0x100 before 0x20; retain arbitrary precision when sorting those values.
-    def key(value):
-        if re.fullmatch(r"0[xX][0-9a-fA-F]+", value):
-            return (0, int(value, 16))
-        return (1, value.casefold(), value)
-    a, b = key(left), key(right)
-    return (a > b) - (a < b)
+def text_sort_key(value):
+    """Compute one binary key per row instead of calling Python on every comparison."""
+    if value.startswith(('0x', '0X')) and re.fullmatch(r'0[xX][0-9a-fA-F]+', value):
+        digits = value[2:].lstrip('0').lower().encode('ascii')
+        return b'\x00' + len(digits).to_bytes(4, 'big') + digits
+    # UTF-8 preserves Unicode order. Escape embedded NUL to keep prefix and
+    # casefold ties identical to comparing (value.casefold(), value).
+    folded = value.casefold().encode('utf-8').replace(b'\0', b'\0\xff')
+    return b'\x01' + folded + b'\0\0' + value.encode('utf-8')
 
 
 def now():
@@ -72,9 +72,34 @@ def wide_order_key(encoded, column):
     return length_order.to_bytes(2, 'big') + integer.to_bytes(width, 'big', signed=True)
 
 
+_FLOAT_LITERAL = re.compile(r'(?:^|[:,\[])\s*-?[0-9]+[.eE]')
+
+
+def unlikely_match(encoded, needle):
+    """Skip decoding only when the JSON cannot conceal a literal match.
+
+    Non-ASCII text can casefold to ASCII, escapes change spelling, and
+    numbers can have alternative decimal encodings. Fall back on any doubt.
+    """
+    if not needle.isascii() or '\\u' in encoded:
+        return False
+    # Integer spellings are preserved. Floats can stringify differently, so
+    # always let the full matcher handle those rows (including exponents).
+    if needle.isdigit():
+        return needle not in encoded and not _FLOAT_LITERAL.search(encoded)
+    if not encoded.isascii() or ('/' in needle and '\\/' in encoded):
+        return False
+    if not any('a' <= ch <= 'z' and ch not in 'enifa' for ch in needle):
+        return False
+    if '\\' in encoded and ('\\' in needle or '"' in needle or not needle.isprintable()):
+        return False
+    return needle not in encoded.lower()
+
+
 def contains_value(encoded, query):
     """Literal search of values, excluding JSON keys, escapes and punctuation."""
     needle=query.casefold()
+    if unlikely_match(encoded, needle):return 0
     def matches(value):
         if isinstance(value,dict):
             return any(matches(v) for v in value.values())
@@ -90,7 +115,7 @@ def connection(*, check_same_thread=True):
     conn = sqlite3.connect(DATA / "studio.sqlite3", timeout=30, check_same_thread=check_same_thread)
     conn.row_factory = sqlite3.Row
     conn.create_function("studio_casefold", 1, lambda value: value.casefold() if isinstance(value, str) else value, deterministic=True)
-    conn.create_collation("studio_text", compare_text)
+    conn.create_function("studio_text_sort_key", 1, text_sort_key, deterministic=True)
     conn.create_function("studio_exact_number",2,lambda data,key:str(json.loads(data)[key]),deterministic=True)
     conn.create_function("studio_wide_integer",1,wide_integer,deterministic=True)
     conn.create_function("studio_wide_order_key",2,wide_order_key,deterministic=True)
@@ -132,6 +157,17 @@ def init():
           note TEXT NOT NULL DEFAULT '', created TEXT NOT NULL,
           UNIQUE(run_id,row_idx)
         );
+        CREATE TABLE IF NOT EXISTS bookmark_labels (
+          bookmark_id TEXT PRIMARY KEY REFERENCES bookmarks(id) ON DELETE CASCADE,
+          tags TEXT NOT NULL DEFAULT '[]', color TEXT NOT NULL DEFAULT '',
+          pinned INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS observation_drafts (
+          case_id TEXT NOT NULL REFERENCES cases(id), run_id TEXT NOT NULL,
+          row_idx INTEGER NOT NULL, draft TEXT NOT NULL,
+          PRIMARY KEY(case_id,run_id,row_idx),
+          FOREIGN KEY(run_id,row_idx) REFERENCES result_rows(run_id,idx) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS workspace_notebook (
           id INTEGER PRIMARY KEY CHECK(id=1),text TEXT NOT NULL DEFAULT '',draft TEXT,updated TEXT NOT NULL
@@ -159,7 +195,8 @@ def init():
         """)
         for table, additions in {
             "cases": {"source_kind": "TEXT DEFAULT 'memory'", "detect_status": "TEXT DEFAULT 'manual'", "detected_banner": "TEXT DEFAULT ''", "image_format": "TEXT DEFAULT ''", "detect_message": "TEXT DEFAULT ''", "hash_progress": "REAL DEFAULT 0", "hash_error": "TEXT DEFAULT ''", "file_fingerprint": "TEXT"},
-            "runs": {"purpose": "TEXT DEFAULT 'analysis'", "memory_peak_bytes": "INTEGER DEFAULT 0", "memory_budget_mb": "INTEGER DEFAULT 0", "pipeline_summary_json": "TEXT DEFAULT '{}'", "worker_command": "TEXT DEFAULT ''", "studio_version": "TEXT DEFAULT ''", "studio_sha256": "TEXT DEFAULT ''"},
+            "runs": {"purpose": "TEXT DEFAULT 'analysis'", "memory_peak_bytes": "INTEGER DEFAULT 0", "memory_budget_mb": "INTEGER DEFAULT 0", "pipeline_summary_json": "TEXT DEFAULT '{}'", "worker_command": "TEXT DEFAULT ''", "studio_version": "TEXT DEFAULT ''", "studio_sha256": "TEXT DEFAULT ''",
+                     "queue_position": "INTEGER"},
             "timeline_index": {"version": "INTEGER NOT NULL DEFAULT 1"},
         }.items():
             existing = {row[1] for row in c.execute(f"PRAGMA table_info({table})")}
@@ -177,6 +214,14 @@ def init():
         if 'legacy_source_run' in run_columns:
             c.execute('ALTER TABLE runs DROP COLUMN legacy_source_run')
         c.execute("UPDATE runs SET status='interrupted', finished=?, message='Application restarted during execution' WHERE status IN ('running','indexing')", (now(),))
+        # Old versions could queue a new identification after a hash failure.
+        # Such a job can never be taken by the worker. Keep the failed job as history.
+        c.execute("""UPDATE runs SET status='failed',finished=?,error='Image could not be hashed',
+            message='Evidence verification failed' WHERE status='queued' AND purpose LIKE 'detection%'
+            AND case_id IN (SELECT id FROM cases WHERE hash_status='failed')""",(now(),))
+        c.execute("""UPDATE cases SET detect_status='unknown',detect_message=?
+            WHERE hash_status='failed' AND detect_status IN ('banners','windows','queued')""",
+            ('Не удалось прочитать и проверить исходный образ',))
         c.execute("""UPDATE cases SET detect_status='interrupted', detect_message=?
             WHERE detect_status IN ('banners','windows','queued') AND NOT EXISTS (
                 SELECT 1 FROM runs WHERE case_id=cases.id AND purpose IN ('detection-banners','detection-windows')
@@ -189,6 +234,25 @@ def init():
         for table in ('cases','runs','bookmarks'):
             for operation in ('INSERT','UPDATE','DELETE'):
                 c.execute(f"CREATE TRIGGER IF NOT EXISTS pulse_{table}_{operation} AFTER {operation} ON {table} BEGIN UPDATE workspace_revision SET revision=revision+1 WHERE id=1; END")
+
+
+        # Separate structural changes from high frequency worker progress.
+        # One record per case/scope, never one record per progress tick.
+        c.execute('CREATE TABLE IF NOT EXISTS view_revisions(scope TEXT PRIMARY KEY, rev INTEGER NOT NULL)')
+        for table in ('cases','runs','bookmarks'):
+            for op in ('INSERT','DELETE','UPDATE'):
+                row = 'OLD' if op == 'DELETE' else 'NEW'
+                scopes = ["'cases'"] if table == 'cases' or op != 'UPDATE' else []
+                if table != 'cases':
+                    scopes.append(f"'{table}:'||{row}.case_id")
+                if table == 'runs':
+                    scopes.append("'activity'")
+                # Progress-only changes are sent as compact deltas by /pulse.
+                event = ('UPDATE OF status,queue_position,created,plugin,columns_json,params,command,finished,error'
+                         if table == 'runs' and op == 'UPDATE' else op)
+                body = ''.join(f'INSERT INTO view_revisions(scope,rev) VALUES ({scope},1) '
+                               'ON CONFLICT(scope) DO UPDATE SET rev=rev+1;' for scope in scopes)
+                c.execute(f'CREATE TRIGGER IF NOT EXISTS views_{table}_{op} AFTER {event} ON {table} BEGIN {body} END')
 
 
 def all_rows(sql, args=()):
@@ -212,7 +276,8 @@ def update_run(run_id, **values):
 
 
 def settings():
-    stored = {r["key"]: json.loads(r["value"]) for r in all_rows("SELECT * FROM settings")}
+    # Saved plugin arguments belong to the analyst, not each run's engine snapshot.
+    stored = {r["key"]: json.loads(r["value"]) for r in all_rows("SELECT * FROM settings WHERE key NOT GLOB 'batch-profile:*'")}
     return {"offline": False, "symbol_dirs": [], "plugin_dirs": [], "memory_limit_mb":0,"language":default_language(),"theme":default_theme(), **stored}
 
 

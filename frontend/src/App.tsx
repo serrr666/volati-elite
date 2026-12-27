@@ -1,14 +1,23 @@
-import {NotebookEditor,QuickNotebook,ObservationNote,investigationNotes} from './NotebookEditor';
+import {QuickNotebook,investigationNotes} from './NotebookEditor';
+import {ObservationNote} from './NotebookObservation';
+import {BookmarksView} from './NotebookBookmarks';
+import {observationDrafts,type ObservationInput} from './observationDrafts';
+import {ProcessCard} from './ProcessCard';
+import {QueuePanel} from './QueuePanel';
+import {ListChecks} from 'lucide-react';
+import {label as reviewLabel} from './reviewLabels';
 import {CaseResultSearch} from "./CaseResultSearch";
 import {DumpFileOutcomes, FileScanPivot, RunArtifacts, type ExtractedFile} from './ResultActions';
 import {SourceActions} from './SourceActions';
 import {copyCsv} from './csvClipboard';
 import {ColumnFilter,filterArgument,type ColumnFilters} from './ColumnFilter';
-import {PluginBatch,PluginArgument,type BatchRequest} from './PluginBatch';
+import {PluginBatch,PluginArgument,useDumpConfirmation,type BatchRequest} from './PluginBatch';
+import {compatibleWithCase,needsDumpWarning} from './batchProfiles';
 import {matchesRunHistory} from './runHistory';
 import {useResource} from './useResource';
 import {useDialogFocus} from './useDialogFocus';
 import {PageNavigation} from './PageNavigation';
+import {TimelineView} from './TimelineView';
 import './qa.css';
 import {HelpDialog} from './HelpDialog';
 import type {Language} from './languages';
@@ -36,7 +45,7 @@ import {automaticCaseName} from './caseIdentity';
 import {flushSync} from 'react-dom';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Activity, ArrowRight, ArrowUpRight, BookMarked, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clock3, Command, Copy, Cpu, Download, FileSearch, FileText, Filter, FolderOpen, Globe, HardDrive, Hash, HelpCircle, Layers, LayoutDashboard, LayoutGrid, List, Loader2, Network, Play, Plus, PlugZap, RefreshCw, Search, Settings as SettingsIcon, ShieldCheck, SlidersHorizontal, Sparkles, Square, Star, Terminal, Trash2, X } from 'lucide-react';
+import { Activity, ArrowRight, ArrowUpRight, BookMarked, Check, CheckCircle2, ChevronDown, ChevronRight, Clock3, Command, Copy, Cpu, Download, FileSearch, FileText, Filter, FolderOpen, Globe, HardDrive, Hash, HelpCircle, Layers, LayoutDashboard, LayoutGrid, List, Loader2, Network, Play, Plus, PlugZap, RefreshCw, Search, Settings as SettingsIcon, ShieldCheck, SlidersHorizontal, Sparkles, Square, Star, Terminal, Trash2, X } from 'lucide-react';
 import { ApiError, api, post, bytes, elapsed, short, time, value } from './api';
 import { categories, explain, pick, steps } from './guides';
 import type { Bookmark, Case, Health, OS, Plugin, ResultRow, Run, Settings, View } from './types';
@@ -91,7 +100,7 @@ export default function App() {
     const [health, setHealth] = useState<Health | null>(null), [plugins, setPlugins] = useState<Plugin[]>([]), [cases, setCases] = useState<Case[]>([]), [workspace,setWorkspace]=useState<WorkspaceState>({activeId:'',openIds:[]});
     const caseId=workspace.activeId;
     const preferenceWriter=useRef(new LatestWriter<Record<string,unknown>>(value=>api('/preferences',{method:'PUT',body:JSON.stringify(value)})));
-    window.__volstudioFlushDrafts=()=>Promise.all([investigationNotes.flushAll(),noteDrafts.flushAll(),workspaceDrafts.flushAll(),preferenceWriter.current.flush()]).then(()=>{});
+    window.__volstudioFlushDrafts=()=>Promise.all([investigationNotes.flushAll(),observationDrafts.flushAll(),noteDrafts.flushAll(),workspaceDrafts.flushAll(),preferenceWriter.current.flush()]).then(()=>{});
     const pendingCase=useRef<{id:string;view:View;runId?:string}|null>(null);
     function setCaseId(id:string){setWorkspace(state=>openWorkspaceCase(state,id))}
     const [activity,setActivity]=useState<WorkspaceActivity|null>(null),[activityError,setActivityError]=useState('');
@@ -106,6 +115,7 @@ export default function App() {
     const [plugin, setPlugin] = useState<Plugin | null>(null), [params, setParams] = useState<Record<string, unknown>>({}), [creating, setCreating] = useState(false), [palette, setPalette] = useState(false), [help, setHelp] = useState(false);
     const [toast, setToast] = useState<{id:number;text:string}|null>(null), [theme, setTheme] = useState(() => document.documentElement.dataset.theme || localStorage.getItem('vol3.theme') || 'dark'), [caseMenu, setCaseMenu] = useState(false), [queueOpen, setQueueOpen] = useState(false);
     const [language,setUILanguage]=useState(getLanguage);
+    const {confirmDump,dumpDialog}=useDumpConfirmation();
     const [notebookOpen,setNotebookOpen]=useState(false);
     const [hiddenRecent, setHiddenRecent] = useState<string[]>([]);
     const [favorites, setFavorites] = useState<string[]>([]);
@@ -123,6 +133,9 @@ export default function App() {
     const [pipelineDraft,setPipelineDraft]=useState<Run|null>(null);
     const [pipelineEdit,setPipelineEdit]=useState(false);
     const caseSearchQueries = useRef(new Map<string,string>());
+    const [timelinePid,setTimelinePid]=useState<number>();
+    const [logTarget,setLogTarget]=useState('');
+    useEffect(()=>{if(view!=='timeline')setTimelinePid(undefined);if(view!=='results'||selectedRun!==logTarget)setLogTarget('')},[view,caseId,selectedRun,logTarget]);
     const [focusRow,setFocusRow]=useState<FocusRow|null>(null);
     const finishFocusRow=useCallback((handled:FocusRow)=>setFocusRow(pending=>pending===handled?null:pending),[]);
     useEffect(() => {
@@ -151,9 +164,18 @@ export default function App() {
         clearTimeout(timers.current); timers.current = setTimeout(() => setToast(null), 3500); }, []);
     const failure = useCallback((e: unknown) => notify(e instanceof Error ? e.message : String(e)), [notify]);
     const reloadCases = useCallback(async () => {const sequence=++caseListSequence.current.requested;const list=await api<Case[]>('/cases');if(sequence>caseListSequence.current.applied){caseListSequence.current.applied=sequence;setCases(old=>JSON.stringify(old)===JSON.stringify(list)?old:list)}return list},[]);
-    const reloadRuns = useCallback(() => !caseId?Promise.resolve():caseReads.current.load(caseId,
-        signal=>Promise.all([api<Run[]>(`/cases/${caseId}/runs`,{signal}),api<Bookmark[]>(`/cases/${caseId}/bookmarks?display=true`,{signal})]),
-        ([jobs,marks])=>{setCaseData(old=>old.id===caseId&&JSON.stringify(old.runs)===JSON.stringify(jobs)&&JSON.stringify(old.bookmarks)===JSON.stringify(marks)?old:{id:caseId,runs:jobs,bookmarks:marks});setSelectedRun(id=>id||jobs[0]?.id||'')},failure),[caseId,failure]);
+    const reloadRuns = useCallback((jobsChanged=true,marksChanged=true) => {
+        if(!caseId)return Promise.resolve();
+        // An explicit refresh after a mutation must not join an older in-flight read.
+        if(jobsChanged&&marksChanged&&caseReads.current.matches(caseId))caseReads.current.invalidate();
+        return caseReads.current.load(caseId,
+            signal=>Promise.all([jobsChanged?api<Run[]>(`/cases/${caseId}/runs`,{signal}):null,
+                marksChanged?api<Bookmark[]>(`/cases/${caseId}/bookmarks?display=true`,{signal}):null]),
+            ([jobs,marks])=>{
+                setCaseData(old=>({id:caseId,runs:jobs??(old.id===caseId?old.runs:[]),bookmarks:marks??(old.id===caseId?old.bookmarks:[])}));
+                if(jobs)setSelectedRun(id=>id||jobs[0]?.id||'');
+            },failure);
+    },[caseId,failure]);
     useEffect(()=>{const next=pendingCase.current?.id===caseId?pendingCase.current:null;pendingCase.current=null;setSelectedRun(next?.runId??'');setView(next?.view??'overview');setPlugin(null);setParams({});setPipelineDraft(null);setFocusRow(null);setQueueOpen(false)},[caseId]);
     function openSavedCase(id:string,nextView?:View,runId?:string){
         if(id===caseId){
@@ -165,8 +187,8 @@ export default function App() {
         }
         setCaseMenu(false);
     }
-    async function closeCase(id:string){try{await investigationNotes.flushAll();await noteDrafts.flushAll();await workspaceDrafts.flushAll();caseSearchQueries.current.delete(id);setWorkspace(state=>closeWorkspaceCase(state,id));}catch(e){failure(e)}}
-    async function closeAllCases(){try{await investigationNotes.flushAll();await noteDrafts.flushAll();await workspaceDrafts.flushAll();pendingCase.current=null;caseSearchQueries.current.clear();setWorkspace({activeId:'',openIds:[]});setCaseMenu(false);setView('overview')}catch(e){failure(e)}}
+    async function closeCase(id:string){try{await investigationNotes.flushAll();await observationDrafts.flushAll();await noteDrafts.flushAll();await workspaceDrafts.flushAll();caseSearchQueries.current.delete(id);setWorkspace(state=>closeWorkspaceCase(state,id));}catch(e){failure(e)}}
+    async function closeAllCases(){try{await investigationNotes.flushAll();await observationDrafts.flushAll();await noteDrafts.flushAll();await workspaceDrafts.flushAll();pendingCase.current=null;caseSearchQueries.current.clear();setWorkspace({activeId:'',openIds:[]});setCaseMenu(false);setView('overview')}catch(e){failure(e)}}
     const startup=useResource(async()=>{
         const [h,p,list,pref]=await Promise.all([api<Health>('/health'),api<{plugins:Plugin[]}>('/plugins'),api<Case[]>('/cases'),api<{language:Language;theme:string;last_case:string;hide_tip:boolean;open_cases:string[];hidden_recent_cases?:string[];favorite_plugins?:string[];hide_overview_suggestions?:boolean}>('/preferences')]);
         return {h,p,list,pref};
@@ -174,18 +196,44 @@ export default function App() {
     useEffect(()=>{if(startup.state.status!=='ready')return;const {h,p,list,pref}=startup.state.value;setHealth(h);setPlugins(p.plugins);setCases(list);setLanguage(pref.language);setUILanguage(pref.language);setTheme(pref.theme);setHiddenRecent(pref.hidden_recent_cases??[]);setFavorites(pref.favorite_plugins??[]);setHideTip(pref.hide_tip??false);setTipVisible(!pref.hide_tip);setHideOverviewSuggestions(pref.hide_overview_suggestions??false);setWorkspace(restoreWorkspace(list.map(c=>c.id),pref));setPrefsReady(true)},[startup.state]);
     useEffect(()=>{if(prefsReady)preferenceWriter.current.submit({language,theme,last_case:caseId,open_cases:workspace.openIds,hide_tip:hideTip,hidden_recent_cases:hiddenRecent,favorite_plugins:favorites,hide_overview_suggestions:hideOverviewSuggestions}).catch(failure)},[language,theme,caseId,workspace.openIds,prefsReady,hideTip,hiddenRecent,favorites,hideOverviewSuggestions,failure]);
     useEffect(()=>{
+        type Versions={runs:number;bookmarks:number;cases:number;activity:number};
+        type Pulse={revision:number;busy:boolean;versions?:Versions;live?:Partial<Run>[]};
         let alive=true,running=false,revision:number|undefined,timer:ReturnType<typeof setTimeout>;
+        let versions:Versions|undefined;
         async function tick(){
-            if(!alive||running)return;running=true;let delay=10000;
-            try{if(!document.hidden){const pulse=await api<{revision:number;busy:boolean}>('/workspace/pulse');if(!alive)return;delay=pulse.busy?2000:10000;
-                if(pulse.revision!==revision){await Promise.all([reloadRuns(),reloadCases(),reloadWorkspace()]);revision=pulse.revision}}}
-            catch{/* A later pulse retries; explicit view loads retain their error states. */}
+            if(!alive||running)return; running=true;let delay=7000;
+            try{
+                if(document.hidden)return;
+                const pulse=await api<Pulse>('/workspace/pulse?case_id='+encodeURIComponent(caseId));
+                if(!alive)return;
+                delay=pulse.busy?1400:7000;
+                if(pulse.revision===revision)return;
+                const next=pulse.versions;
+                const changed=(part:keyof Versions)=>!versions||!next||versions[part]!==next[part];
+                await Promise.all([
+                    changed('runs')||changed('bookmarks')?reloadRuns(changed('runs'),changed('bookmarks')):null,
+                    changed('cases')?reloadCases():null,
+                    changed('activity')?reloadWorkspace():null
+                ]);
+                if(!alive)return;
+                if(pulse.live?.length){
+                    const updates=new Map(pulse.live.map(r=>[r.id,r]));
+                    const update=<T extends Run>(items:T[])=>items.map(r=>{
+                        const latest=updates.get(r.id);
+                        return latest&&latest.case_id===r.case_id&&latest.status===r.status?{...r,...latest}:r;
+                    });
+                    if(!changed('runs')&&pulse.live.some(r=>r.case_id===caseId))
+                        setCaseData(old=>old.id===caseId?{...old,runs:update(old.runs)}:old);
+                    if(!changed('activity'))setActivity(old=>old?{...old,active:update(old.active),runs:update(old.runs)}:old);
+                }
+                revision=pulse.revision;versions=next;
+            } catch{/* Retry on next pulse. */}
             finally{running=false;if(alive)timer=setTimeout(tick,delay)}
         }
         function visible(){if(!document.hidden){clearTimeout(timer);void tick()}}
         void tick();document.addEventListener('visibilitychange',visible);
         return()=>{alive=false;clearTimeout(timer);document.removeEventListener('visibilitychange',visible)};
-    },[reloadRuns,reloadCases,reloadWorkspace]);
+    },[caseId,reloadRuns,reloadCases,reloadWorkspace]);
     useEffect(() => { localStorage.setItem('vol3.case', caseId); }, [caseId]);
     useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('vol3.theme', theme); }, [theme]);
     useEffect(() => { function key(e: KeyboardEvent) { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -231,6 +279,7 @@ export default function App() {
         setCreating(true);
         return;
     } try {
+        if(needsDumpWarning(p.id,values)&&!await confirmDump())return;
         const r = await post<Run>(`/cases/${active.id}/runs`, { plugin: p.id, params: values });
         if(caseReads.current.matches(active.id)){
             setSelectedRun(r.id);
@@ -245,9 +294,10 @@ export default function App() {
     } }
     async function queueBatch(requests:BatchRequest[]){
         if(!active)return false;
+        if(requests.some(r=>needsDumpWarning(r.plugin,r.params))&&!await confirmDump())return false;
         try{const jobs=await post<Run[]>(`/cases/${active.id}/runs/batch`,{runs:requests});
             if(caseReads.current.matches(active.id)){setSelectedRun(jobs[0].id);setView('results')}
-            await reloadRuns();notify(tr('Плагины добавлены в очередь: {0}',jobs.length));return true;
+            await Promise.all([reloadRuns(),reloadWorkspace()]);notify(tr('Плагины добавлены в очередь: {0}',jobs.length));return true;
         }catch(e){failure(e);return false}
     }
     async function loadDemo() { try {
@@ -268,6 +318,7 @@ export default function App() {
         failure(e);
     } }
     async function retry(r: Run) { try {
+        if(needsDumpWarning(r.plugin,r.params)&&!await confirmDump())return;
         const n = await post<Run>(`/runs/${r.id}/retry`);
         if(caseReads.current.matches(r.case_id))setSelectedRun(n.id);
         await reloadRuns();
@@ -324,11 +375,11 @@ export default function App() {
     <main className="main-content">
       {view === 'settings' ? <SettingsPage health={health} language={language} theme={theme} changeLanguage={changeLanguage} switchTheme={switchTheme} section={settingsSection} onSection={setSettingsSection} showOverviewSuggestions={!hideOverviewSuggestions} setShowOverviewSuggestions={show=>setHideOverviewSuggestions(!show)}><SettingsView health={health} onSaved={h => { setPlugins(h.plugins); api<Health>('/health').then(setHealth); }} notify={notify} failure={failure}/></SettingsPage> :
             view === 'plugins' ? <PluginCatalog plugins={plugins} active={active} openPlugin={openPlugin} queue={queueBatch} favorites={favorites} toggleFavorite={toggleFavorite}/> :
-                !active ? view==='bookmarks'?<WorkspaceNotebook cases={cases} openCase={openSavedCase} failure={failure} notify={notify}/>:view==='results'||view==='timeline'||view==='pipeline'?<WorkspaceHistory mode={view} activity={activity} error={activityError} retry={reloadWorkspace} cases={cases} openCase={openSavedCase} openImage={()=>openEvidence()}/>:<><Welcome count={plugins.length} open={() => openEvidence()}/><SavedCases cases={cases} openCase={openSavedCase} hidden={hiddenRecent} toggleHidden={toggleRecent}/></> :
+                !active ? view==='bookmarks'?<WorkspaceNotebook cases={cases} openCase={openSavedCase} failure={failure} notify={notify}/>:view==='results'||view==='timeline'||view==='pipeline'?<WorkspaceHistory mode={view} activity={activity} error={activityError} retry={reloadWorkspace} cases={cases} openCase={openSavedCase} openImage={()=>openEvidence()}/>:<><Welcome demo={loadDemo} count={plugins.length} open={() => openEvidence()}/><SavedCases cases={cases} openCase={openSavedCase} hidden={hiddenRecent} toggleHidden={toggleRecent}/></> :
                     view === 'overview' ? <><div className="page-heading"><div><h1>{tr('Обзор источника')}<span>.</span></h1><p>{tr('Проверьте источник и выберите следующий шаг анализа.')}</p></div><button className="button secondary" onClick={() => openEvidence()}><Plus size={16}/>{tr("Новый кейс")}</button></div>
        <CaseCard active={active} notify={notify}/>
-       {active.kind !== 'demo' && <DetectionCard openSettings={openAnalysisSettings} active={active} changed={reloadCases} failure={failure} openResult={() => { const r = runs.find(r => r.plugin === 'banners.Banners'); if (r)
-                        openResult(r.id); }}/>}
+       {active.kind !== 'demo' && <DetectionCard openSettings={openAnalysisSettings} active={active} changed={reloadCases} failure={failure}
+           runs={runs} reopen={()=>openEvidence(active.path)} openResult={(id,log)=>{setLogTarget(log?id:'');openResult(id)}}/>}
        {nonMemory && <SourceActions key={active.id} active={active} openFile={openEvidence}
            searchStrings={() => navigate('pipeline')}/>}
        {suggestedSteps.length > 0 && <section aria-labelledby="overview-suggestions-title">
@@ -340,13 +391,16 @@ export default function App() {
                         view === 'pipeline' ? <PipelineWorkbench key={active.id+(pipelineDraft?.id??'')+String(pipelineEdit)} initial={pipelineDraft} edit={pipelineEdit} active={active} runs={runs} failure={failure} queued={r=>{reloadRuns().catch(failure);openResult(r.id)}}/> :
                         view === 'results' ? <>
                             <CaseResultsHeader key={active.id} caseId={active.id} searchQueries={caseSearchQueries.current} openResult={openResult} choosePlugin={()=>setView('plugins')}/>
-                            <Results openSettings={openAnalysisSettings} historyScroll={runHistoryScroll.current} historyFilters={runHistoryFilters.current} key={active.id+":"+(current?.id??"none")} focusRow={focusRow} finishFocusRow={finishFocusRow} pipelineFor={(r,edit=false)=>{setPipelineDraft(r);setPipelineEdit(edit);setView('pipeline')}} active={active} runs={runs} current={current} plugins={plugins} bookmarks={bookmarks} select={setSelectedRun} openPlugin={openPlugin} cancel={cancel} retry={retry} removeRun={removeRun} refreshBookmarks={reloadRuns} notify={notify} failure={failure}/>
+                            <Results openLinked={openResult} startLog={!!logTarget&&current?.id===logTarget} timeline={pid=>{setTimelinePid(pid);setView('timeline')}} openSettings={openAnalysisSettings} historyScroll={runHistoryScroll.current} historyFilters={runHistoryFilters.current} key={active.id+":"+(current?.id??"none")} focusRow={focusRow} finishFocusRow={finishFocusRow} pipelineFor={(r,edit=false)=>{setPipelineDraft(r);setPipelineEdit(edit);setView('pipeline')}} active={active} runs={runs} current={current} plugins={plugins} bookmarks={bookmarks} select={setSelectedRun} openPlugin={openPlugin} cancel={cancel} retry={retry} removeRun={removeRun} refreshBookmarks={reloadRuns} notify={notify} failure={failure}/>
                         </> :
-                            view === 'bookmarks' ? <BookmarksView key={active.id} active={active} bookmarks={bookmarks} openResult={openResult} reload={reloadRuns} notify={notify} failure={failure} reloadCases={reloadCases}/> :
-                                <TimelineView key={active.id} active={active} runs={runs} openResult={openResult} failure={failure}/>}
-    </main><footer className="statusbar"><span><span className="live-dot"/>{tr('ЛОКАЛЬНОЕ ПРОСТРАНСТВО')}<span className="status-sep">/</span>{active ? osLabel[active.os] : tr("Нет открытого кейса")}</span><span>{inProgress.length > 0 ? <button onClick={() => setQueueOpen(!queueOpen)}><Loader2 size={12} className="spin"/>{tr("Активных запусков: {0}",inProgress.length)}</button> : view==='results'&&current?.status==='failed' ? <span className="footer-run-error">{tr("Запуск не завершён")}</span> : <><Check size={12}/>{tr("Готово")}</>}</span></footer>
+                            view === 'bookmarks' ? <BookmarksView key={active.id} active={active} bookmarks={bookmarks} openResult={openResult} reload={reloadRuns} failure={failure}/> :
+                                <TimelineView initialPid={timelinePid} key={active.id} active={active} runs={runs} openResult={openResult} failure={failure}/>}
+    </main><footer className="statusbar"><span><span className="live-dot"/>{tr('ЛОКАЛЬНОЕ ПРОСТРАНСТВО')}<span className="status-sep">/</span>{active ? osLabel[active.os] : tr("Нет открытого кейса")}</span><span>{view==='results'&&current?.status==='failed'&&!inProgress.length&&<span className="footer-run-error">{tr("Запуск не завершён")}</span>}
+        <button className="queue-link" type="button" title={tr("Очередь анализа")} aria-label={tr("Очередь анализа")} aria-expanded={queueOpen} onClick={()=>{if(!queueOpen)void reloadWorkspace();setQueueOpen(!queueOpen)}}>
+            {inProgress.length ? <><Loader2 size={12} className="spin"/>{tr("Активных запусков: {0}",inProgress.length)}</> : <><ListChecks size={14}/>{tr("Очередь анализа")}</>}
+        </button></span></footer>
     </div>
-    {queueOpen && <section className="queue-popover"><div className="panel-heading"><h3>{tr("Очередь анализа")}</h3><IconButton title={tr("Скрыть очередь")} onClick={() => setQueueOpen(false)}><X size={16}/></IconButton></div>{inProgress.length ? inProgress.map(r => <div className="queue-item" key={r.id}><div><button onClick={() => { openSavedCase(r.case_id,'results',r.id); setQueueOpen(false); }}>{r.plugin.split('.').at(-1)}</button><IconButton title={tr("Отменить запуск")} onClick={() => cancel(r)}><Square size={12}/></IconButton></div><Status status={r.status}/><div className={'progress-track '+(measuredProgress(r)===null?'indeterminate':'')}><i style={{width:(measuredProgress(r)??35)+'%'}}/></div></div>) : <p className="muted">{tr("Очередь пуста")}</p>}</section>}
+    {queueOpen && <QueuePanel activity={activity} close={()=>setQueueOpen(false)} open={openSavedCase} reload={async()=>{await Promise.all([reloadRuns(),reloadWorkspace()])}} retry={retry}/>}
     {creating && <ImportDialog close={() => setCreating(false)} imported={async (c) => { await reloadCases(); setCaseId(c.id); setView('overview'); setCreating(false); notify(tr("Образ подключён. SHA-256 рассчитывается в фоне.")); }} failure={failure}/>}
     {plugin && <PluginSheet key={plugin.id} plugin={plugin} params={params} setParams={setParams} active={active} consoleBuild={consoleRun?.unsupported_console_build} openCmdline={consoleRun?.unsupported_console_build && cmdlinePlugin ? () => {
         const existing = reusableRun(runs, cmdlinePlugin.id);
@@ -354,7 +408,8 @@ export default function App() {
         else openPlugin(cmdlinePlugin);
     } : undefined} close={() => setPlugin(null)} launch={() => launch(plugin, params)}/>}
     {palette && <CommandPalette plugins={plugins} close={() => setPalette(false)} select={openPlugin}/>}
-    {notebookOpen&&<QuickNotebook active={active} close={()=>setNotebookOpen(false)}/>}
+    {notebookOpen&&<QuickNotebook active={active} bookmarks={bookmarks} openResult={openResult} close={()=>setNotebookOpen(false)}/>}
+    {dumpDialog}
     {help&&<HelpDialog engine={health?.engine_version??'—'} close={()=>setHelp(false)} settings={()=>{setHelp(false);openAnalysisSettings()}} demo={()=>{setHelp(false);loadDemo()}} showTip={!tipVisible?()=>{setHideTip(false);setTipVisible(true);setTipPrompt(false);setHelp(false)}:undefined}/>}
     {tipPrompt&&<div className="tip-prompt" role="status"><div><CheckCircle2 size={17}/><span>{tr('Подсказка скрыта')}<small className="tip-help-note">{tr('Она всегда доступна в справке — значок ? справа сверху.')}</small></span><IconButton title={tr('Закрыть')} onClick={()=>setTipPrompt(false)}><X size={14}/></IconButton></div><div><button onClick={()=>{setHideTip(true);setTipPrompt(false)}}>{tr('Не показывать при запуске')}</button><button onClick={()=>{setTipVisible(true);setTipPrompt(false)}}>{tr('Вернуть')}</button></div></div>}{toast && <div role="status" aria-live="polite" key={toast.id} className="toast"><span>{toast.text}</span><button onClick={() => setToast(null)} aria-label={tr("Закрыть уведомление")}><X size={15}/></button></div>}
   </div>;
@@ -371,23 +426,33 @@ function ResourceSettings({config,setConfig}:{config:Settings;setConfig:(s:Setti
  {custom?<label className="custom-memory"><span>{tr('Лимит памяти')}</span><div><input type="text" inputMode="decimal" value={amount} aria-label={tr('Свой лимит памяти в ГБ')} onChange={e=>{setAmount(e.target.value);const n=Number(e.target.value.replace(',','.'));setConfig({...config,memory_limit_mb:n>=0.25&&n<=1024?Math.round(n*1024):-1})}}/><strong>{tr('ГБ')}</strong></div><small>{tr('От 0,25 до 1024 ГБ. Это верхний лимит, память заранее не выделяется.')}</small></label>:<select className="resource-select" aria-label={tr('Лимит ОЗУ')} value={mb} onChange={e=>setConfig({...config,memory_limit_mb:Number(e.target.value)})}><option value="0">{tr('Автоматически (по доступной ОЗУ)')}</option>{presets.map(n=><option value={n*1024} key={n}>{n} {tr('ГБ')}</option>)}{mb>0&&!presets.includes(mb/1024)&&<option value={mb}>{mb/1024} {tr('ГБ')}</option>}</select>}
  </div>;
 }
-function DetectionCard({ openSettings, active, changed, failure, openResult }: {
+function DetectionCard({ openSettings, active, changed, failure, openResult, runs, reopen }: {
     openSettings:()=>void;
     active: Case;
     changed: () => Promise<unknown>;
     failure: (e: unknown) => void;
-    openResult: () => void;
-}) { const detecting = ['banners', 'windows'].includes(active.detect_status || ''); return <section className={'detection-card ' + (detecting ? 'detecting' : '')}><div className="detection-icon">{detecting ? <Loader2 size={20} className="spin"/> : active.detect_status === 'complete' ? <CheckCircle2 size={20}/> : <FileSearch size={20}/>}</div><div className="detection-text"><strong>{detecting ? tr("Определяем образ автоматически") : active.detect_status === 'complete' ? tr("{0} \u00B7 определено автоматически", osLabel[active.os]) : tr("Параметры образа")}</strong><p>{tr(active.detect_message) || tr("Вы можете выбрать операционную систему вручную.")}{active.image_format && <span> · {tr(active.image_format)}</span>}</p>{active.detected_banner && <details className="kernel-identity"><summary>{tr('Идентификатор ядра')}</summary><code>{active.detected_banner}</code></details>}{active.os==='linux'&&active.source_kind==='memory'&&!detecting&&<div className="linux-analysis-help"><p>{tr("Баннер Linux найден. Для разбора процессов и других структур нужен ISF JSON с точным соответствием полному баннеру; одного номера версии ядра недостаточно.")}</p><button className="text-button" onClick={openSettings}>{tr('Настроить данные ОС')}<ArrowUpRight size={14}/></button></div>}</div>{detecting ? <span className="detection-phase">{active.detect_status === 'banners' ? 'BANNERS' : 'WINDOWS INFO'}</span> : <select disabled={active.source_kind==='auxiliary'||active.source_kind==='unsupported'} aria-label={tr("Изменить ОС кейса")} value={active.os} onChange={e => api(`/cases/${active.id}`, { method: 'PATCH', body: JSON.stringify({ os: e.target.value }) }).then(changed).catch(failure)}><option value="unknown">{tr("ОС неизвестна")}</option><option value="windows">Windows</option><option value="linux">Linux</option><option value="mac">macOS</option></select>}<button className="icon-button" disabled={detecting||active.hash_status==='pending'} title={tr('Повторно определить формат и ОС')} aria-label={tr('Повторно определить формат и ОС')} onClick={()=>post(`/cases/${active.id}/detect`,{}).then(changed).catch(failure)}><RefreshCw size={16}/></button><IconButton title={tr("Посмотреть результат Banners")} disabled={active.source_kind!=='memory'} onClick={openResult}><ArrowUpRight size={16}/></IconButton></section>; }
+    openResult: (id:string,log?:boolean) => void;
+    runs:Run[];
+    reopen:()=>void;
+}) {
+    const detecting=['banners','windows'].includes(active.detect_status||'');
+    const failedHash=active.hash_status==='failed';
+    const banners=runs.find(r=>r.plugin==='banners.Banners');
+    const info=runs.find(r=>r.purpose==='detection-windows');
+    const showLog=info&&!detecting&&!failedHash&&['unknown','identified'].includes(active.detect_status||'')&&(!banners||info.created>=banners.created);
+    return <section className={'detection-card ' + (detecting ? 'detecting' : '')}><div className="detection-icon">{detecting ? <Loader2 size={20} className="spin"/> : active.detect_status === 'complete' ? <CheckCircle2 size={20}/> : <FileSearch size={20}/>}</div><div className="detection-text"><strong>{detecting ? tr("Определяем образ автоматически") : active.detect_status === 'complete' ? tr("{0} \u00B7 определено автоматически", osLabel[active.os]) : tr("Параметры образа")}</strong><p>{tr(active.detect_message) || tr("Вы можете выбрать операционную систему вручную.")}{active.image_format && <span> · {tr(active.image_format)}</span>}</p>{failedHash&&<button type="button" className="text-button recheck-link" onClick={reopen}><RefreshCw size={14}/>{reviewLabel('reopen')}</button>}
+        {showLog&&<button type="button" className="text-button recheck-link" onClick={()=>openResult(info.id,true)}>{reviewLabel('log')}<ArrowUpRight size={14}/></button>}
+        {active.detected_banner && <details className="kernel-identity"><summary>{tr('Идентификатор ядра')}</summary><code>{active.detected_banner}</code></details>}{active.os==='linux'&&active.source_kind==='memory'&&!detecting&&!failedHash&&<div className="linux-analysis-help"><p>{!active.detected_banner?reviewLabel('manual'):tr("Баннер Linux найден. Для разбора процессов и других структур нужен ISF JSON с точным соответствием полному баннеру; одного номера версии ядра недостаточно.")}</p><button className="text-button" onClick={openSettings}>{tr('Настроить данные ОС')}<ArrowUpRight size={14}/></button></div>}</div>{detecting ? <span className="detection-phase">{active.detect_status === 'banners' ? 'BANNERS' : 'WINDOWS INFO'}</span> : <select disabled={active.source_kind==='auxiliary'||active.source_kind==='unsupported'} aria-label={tr("Изменить ОС кейса")} value={active.os} onChange={e => api(`/cases/${active.id}`, { method: 'PATCH', body: JSON.stringify({ os: e.target.value }) }).then(changed).catch(failure)}><option value="unknown">{tr("ОС неизвестна")}</option><option value="windows">Windows</option><option value="linux">Linux</option><option value="mac">macOS</option></select>}<button className="icon-button" disabled={detecting||failedHash||active.hash_status==='pending'} title={tr('Повторно определить формат и ОС')} aria-label={tr('Повторно определить формат и ОС')} onClick={()=>post(`/cases/${active.id}/detect`,{}).then(changed).catch(failure)}><RefreshCw size={16}/></button>{banners&&active.source_kind==='memory'&&<IconButton title={tr("Посмотреть результат Banners")} onClick={()=>openResult(banners.id)}><ArrowUpRight size={16}/></IconButton>}</section>; }
 function CaseCard({ active, notify }: {
     active: Case;
     notify: (s: string) => void;
 }) { return <section className="case-card"><div className="case-card-main"><div className="evidence-icon"><HardDrive size={27}/><span className="evidence-led"/></div><div className="case-title"><div><h2>{active.name}</h2><span className={'os-tag ' + active.os}>{active.source_kind==='auxiliary'?tr('Вспомогательный файл'):active.source_kind==='unsupported'?tr('Неподдерживаемый формат'):osLabel[active.os]}</span>{active.kind === 'demo' && <span className="demo-tag">DEMO</span>}</div><p title={active.path}>{active.path}</p><div className="case-facts"><span title={String(active.size)+' B'}><HardDrive size={12}/>{bytes(active.size)}</span><i /><span><Hash size={12}/>{active.hash_status === 'pending' ? <><Loader2 size={11} className="spin"/>{tr("SHA-256 рассчитывается")} · {Math.round(active.hash_progress??0)}%</> : active.hash_status === 'demo' ? tr("Синтетический набор") : active.sha256 ? `SHA-256 ${active.sha256.slice(0, 12)}…` : tr("Ошибка проверки")}{active.sha256 && <IconButton title={tr("Скопировать SHA-256")} onClick={() => navigator.clipboard.writeText(active.sha256!).then(() => notify(tr("SHA-256 скопирован")))}><Copy size={11}/></IconButton>}</span><i /><span>{tr("Кейс")} {active.id.slice(0, 8).toUpperCase()}</span></div></div></div></section>; }
-function Welcome({count,open}:{count:number;open:()=>void}){
+function Welcome({count,open,demo}:{count:number;open:()=>void;demo:()=>void}){
  return <section className="start-screen"><div className="start-heading"><h1>{tr('Новый анализ памяти')}</h1><p>{tr('Откройте дамп, чтобы начать исследование.')}</p></div>
  <div className="start-dropzone" role="button" tabIndex={0} aria-label={tr('Открыть образ памяти')} onClick={open} onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();open()}}}>
  <div className="start-file-icon"><FolderOpen size={32} strokeWidth={1.5}/></div><h2>{tr('Перетащите образ памяти сюда')}</h2><p>{tr('или выберите файл на компьютере')}</p><button className="button primary large" onClick={e=>{e.stopPropagation();open()}}><FolderOpen size={17}/>{tr('Открыть образ памяти')}<ArrowRight size={16}/></button><code>RAW · MEM · VMEM · DMP · LiME · ELF</code></div>
  <div className="start-information"><div><FileSearch size={17}/><span>{tr('Система определяется автоматически через Banners и Info.')}</span></div><div><HardDrive size={17}/><span>{tr('Файл читается по локальному пути без копирования.')}</span></div></div>
- <div className="start-capabilities"><span><PlugZap size={15}/>{count} {tr('установленных плагинов')}</span><span>Windows · Linux · macOS</span></div></section>
+ <div className="start-capabilities"><span><PlugZap size={15}/>{count} {tr('установленных плагинов')}</span><span>Windows · Linux · macOS</span><button type="button" className="text-button training-link" onClick={demo}><Play size={14}/>{tr("Открыть учебный кейс")}</button></div></section>
 }
 
 function PluginCatalog({plugins, active, openPlugin, queue, favorites, toggleFavorite}: {
@@ -399,22 +464,23 @@ function PluginCatalog({plugins, active, openPlugin, queue, favorites, toggleFav
     openPlugin: (p: Plugin) => void;
 }) {
     const [search, setSearch] = useState(''), [os, setOS] = useState<string>(() => active?.os && active.os !== 'unknown' ? active.os : 'all'), [category, setCategory] = useState('all'), [grid, setGrid] = useState(false), [deprecated, setDeprecated] = useState(false), [pluginSort,setPluginSort] = useState<PluginSort>('popular');
-    const [selected,setSelected]=useState<string[]>([]),[batchOpen,setBatchOpen]=useState(false),[batchSending,setBatchSending]=useState(false);
-    const chosen=plugins.filter(p=>selected.includes(p.id));
+    const [selected,setSelected]=useState<BatchRequest[]>([]), [batchSending,setBatchSending]=useState(false);
+    const selectedIds=new Set(selected.map(run=>run.plugin));
+    useEffect(()=>{setSelected([])},[active?.id,active?.os,active?.source_kind]);
     const favoriteIds = new Set(favorites);
     const matchesCategory = (plugin: Plugin, id: string) => id === 'all' ||
         (id === 'favorites' ? favoriteIds.has(plugin.id) : plugin.category === id);
     const sections = Object.entries(categories);
     sections.splice(1, 0, ['favorites', tr('Избранные плагины')]);
-    const compatible=(p:Plugin)=>!active||(((active.source_kind??'memory')==='memory'||p.os==='generic')&&(active.os==='unknown'||p.os==='generic'||p.os===active.os));
-    async function submit(){if(chosen.some(p=>p.args.some(a=>!a.optional&&a.default==null))){setBatchOpen(true);return}
-        setBatchSending(true);try{if(await queue(chosen.map(p=>({plugin:p.id,params:{}}))))setSelected([])}finally{setBatchSending(false)}}
     const filtered = orderPlugins(plugins.filter(p => (os === 'all' || p.os === os || p.os === 'generic') && matchesCategory(p, category) && (deprecated || !p.description.toLowerCase().includes('deprecated')) && [p.id, p.description, ...explain(p)].join(' ').toLowerCase().includes(search.toLowerCase())), pluginSort, category);
-    return <><div className="page-heading"><div><h1>{tr("Плагины Volatility 3")}<span>.</span></h1><p>{tr("Каталог установленного движка. Найдите плагин по названию или вопросу.")}</p></div><span className="count-pill"><PlugZap size={15}/>{plugins.length} {tr("плагинов")}</span></div><div className="catalog-layout"><aside className="category-nav"><small>{tr("КАТЕГОРИИ")}</small>{sections.map(([id, label]) => { const Icon = id === 'favorites' ? Star : id === 'all' ? LayoutGrid : iconFor(id); return <button className={category === id ? 'selected' : ''} onClick={() => setCategory(id)} key={id}><Icon size={16}/><span>{label}</span><em>{plugins.filter(p => matchesCategory(p, id) && (os === 'all' || p.os === os || p.os === 'generic')).length}</em></button>; })}<label className="mini-checkbox"><input type="checkbox" checked={deprecated} onChange={e => setDeprecated(e.target.checked)}/>{tr("Показывать устаревшие")}</label></aside><section className="catalog-main"><div className="catalog-toolbar"><label className="search-input"><Search size={17}/><input placeholder={tr("Название, задача или описание\u2026")} value={search} onChange={e => setSearch(e.target.value)}/>{search && <button onClick={() => setSearch('')} aria-label={tr("Очистить поиск")}><X size={14}/></button>}</label><select aria-label={tr("Операционная система")} value={os} onChange={e => setOS(e.target.value as OS)}><option value="all">{tr("Все ОС")}</option><option value="windows">Windows</option><option value="linux">Linux</option><option value="mac">macOS</option></select><select className="plugin-sort" aria-label={tr('Сортировка плагинов')} title={tr('Основные инструменты для типовых расследований — первыми.')} value={pluginSort} onChange={e=>setPluginSort(e.target.value as PluginSort)}><option value="popular">{tr('По популярности')}</option><option value="name">{tr('По названию')}</option></select><div className="view-toggle"><button aria-label={tr("Список")} className={!grid ? 'selected' : ''} onClick={() => setGrid(false)}><List size={17}/></button><button aria-label={tr("Карточки")} className={grid ? 'selected' : ''} onClick={() => setGrid(true)}><LayoutGrid size={16}/></button></div></div><div className="catalog-count">{filtered.length} {tr("инструментов")}<span>{tr("Нажмите на плагин, чтобы настроить запуск")}</span></div><div className="catalog-batch-toolbar"><span>{tr('Выбрано: {0}',selected.length)}</span><button className="text-button" title={tr('Не более 50 плагинов за один запуск')} disabled={batchSending||new Set([...selected,...filtered.filter(compatible).map(p=>p.id)]).size>50} onClick={()=>setSelected(old=>[...new Set([...old,...filtered.filter(compatible).map(p=>p.id)])])}>{tr('Выбрать видимые')}</button><button className="text-button" disabled={!selected.length||batchSending} onClick={()=>setSelected([])}>{tr('Снять выделение')}</button><button className="icon-button" title={tr('Параметры выбранных плагинов')} disabled={!selected.length||!active||batchSending} onClick={()=>setBatchOpen(true)}><SlidersHorizontal size={16}/></button><button className="button primary compact" disabled={!selected.length||!active||batchSending} title={!active?tr('Сначала откройте образ памяти'):undefined} onClick={submit}>{batchSending?<Loader2 size={15} className="spin"/>:<Play size={15}/>} {tr('Запустить выбранные ({0})',selected.length)}</button></div><div className={grid ? 'plugin-grid' : 'plugin-list'}>{filtered.map(p => { const Icon = iconFor(p.category); return <div key={p.id} className={'plugin-choice'+(selected.includes(p.id)?' is-selected':'')}><input type="checkbox" aria-label={tr('Выбрать плагин {0}',p.name)} checked={selected.includes(p.id)} disabled={batchSending||!compatible(p)||(!selected.includes(p.id)&&selected.length>=50)} onChange={e=>setSelected(old=>e.target.checked?[...old,p.id]:old.filter(id=>id!==p.id))}/><button className="plugin-card" onClick={() => openPlugin(p)}><span className={'plugin-icon ' + p.category}><Icon size={20}/></span><div className="plugin-card-content"><div><h3>{p.name}</h3><span className={'os-tag ' + p.os}>{osLabel[p.os]}</span></div><p>{explain(p)[1]}</p><code>{p.id}</code></div><ArrowUpRight size={17} className="plugin-arrow"/></button>
+    return <><div className="page-heading"><div><h1>{tr("Плагины Volatility 3")}<span>.</span></h1><p>{tr("Каталог установленного движка. Найдите плагин по названию или вопросу.")}</p></div><span className="count-pill"><PlugZap size={15}/>{plugins.length} {tr("плагинов")}</span></div><div className="catalog-layout"><aside className="category-nav"><small>{tr("КАТЕГОРИИ")}</small>{sections.map(([id, label]) => { const Icon = id === 'favorites' ? Star : id === 'all' ? LayoutGrid : iconFor(id); return <button className={category === id ? 'selected' : ''} onClick={() => setCategory(id)} key={id}><Icon size={16}/><span>{label}</span><em>{plugins.filter(p => matchesCategory(p, id) && (os === 'all' || p.os === os || p.os === 'generic')).length}</em></button>; })}<label className="mini-checkbox"><input type="checkbox" checked={deprecated} onChange={e => setDeprecated(e.target.checked)}/>{tr("Показывать устаревшие")}</label></aside><section className="catalog-main"><div className="catalog-toolbar"><label className="search-input"><Search size={17}/><input placeholder={tr("Название, задача или описание\u2026")} value={search} onChange={e => setSearch(e.target.value)}/>{search && <button onClick={() => setSearch('')} aria-label={tr("Очистить поиск")}><X size={14}/></button>}</label><select aria-label={tr("Операционная система")} value={os} onChange={e => setOS(e.target.value as OS)}><option value="all">{tr("Все ОС")}</option><option value="windows">Windows</option><option value="linux">Linux</option><option value="mac">macOS</option></select><select className="plugin-sort" aria-label={tr('Сортировка плагинов')} title={tr('Основные инструменты для типовых расследований — первыми.')} value={pluginSort} onChange={e=>setPluginSort(e.target.value as PluginSort)}><option value="popular">{tr('По популярности')}</option><option value="name">{tr('По названию')}</option></select><div className="view-toggle"><button aria-label={tr("Список")} className={!grid ? 'selected' : ''} onClick={() => setGrid(false)}><List size={17}/></button><button aria-label={tr("Карточки")} className={grid ? 'selected' : ''} onClick={() => setGrid(true)}><LayoutGrid size={16}/></button></div></div><div className="catalog-count">{filtered.length} {tr("инструментов")}<span>{tr("Нажмите на плагин, чтобы настроить запуск")}</span></div>
+        <PluginBatch plugins={plugins} active={active} os={os} visible={filtered} queue={queue}
+            selected={selected} setSelected={setSelected} busy={batchSending} setBusy={setBatchSending}/>
+        <div className={grid ? 'plugin-grid' : 'plugin-list'}>{filtered.map(p => { const Icon = iconFor(p.category); return <div key={p.id} className={'plugin-choice'+(selectedIds.has(p.id)?' is-selected':'')}><input type="checkbox" aria-label={tr('Выбрать плагин {0}',p.name)} checked={selectedIds.has(p.id)} disabled={batchSending||!compatibleWithCase(p,active)||(!selectedIds.has(p.id)&&selected.length>=50)} onChange={e=>setSelected(e.target.checked?[...selected,{plugin:p.id,params:{}}]:selected.filter(r=>r.plugin!==p.id))}/><button className="plugin-card" onClick={() => openPlugin(p)}><span className={'plugin-icon ' + p.category}><Icon size={20}/></span><div className="plugin-card-content"><div><h3>{p.name}</h3><span className={'os-tag ' + p.os}>{osLabel[p.os]}</span></div><p>{explain(p)[1]}</p><code>{p.id}</code></div><ArrowUpRight size={17} className="plugin-arrow"/></button>
         <button className={'icon-button plugin-favorite'+(favoriteIds.has(p.id)?' selected':'')} aria-pressed={favoriteIds.has(p.id)}
             title={tr(favoriteIds.has(p.id)?'Убрать {0} из избранного':'Добавить {0} в избранное',p.name)}
             aria-label={tr(favoriteIds.has(p.id)?'Убрать {0} из избранного':'Добавить {0} в избранное',p.name)}
-            onClick={()=>toggleFavorite(p.id)}><Star size={17} fill={favoriteIds.has(p.id)?'currentColor':'none'}/></button></div>; })}</div>{!filtered.length && <Empty icon={Search} title={tr("Плагинов не найдено")} text={tr(category==='favorites'&&!favorites.length?'Нажмите звёздочку рядом с нужным плагином.':'Попробуйте другой запрос, категорию или операционную систему.')}/>}</section></div>{batchOpen&&<PluginBatch plugins={chosen} close={()=>setBatchOpen(false)} queue={async values=>{const ok=await queue(values);if(ok)setSelected([]);return ok}}/>}</>;
+            onClick={()=>toggleFavorite(p.id)}><Star size={17} fill={favoriteIds.has(p.id)?'currentColor':'none'}/></button></div>; })}</div>{!filtered.length && <Empty icon={Search} title={tr("Плагинов не найдено")} text={tr(category==='favorites'&&!favorites.length?'Нажмите звёздочку рядом с нужным плагином.':'Попробуйте другой запрос, категорию или операционную систему.')}/>}</section></div></>;
 }
 const WINDOWS_MEMMAP = 'windows.memmap.Memmap';
 const CONSOLE_PLUGIN_IDS = new Set(['windows.consoles.Consoles', 'windows.cmdscan.CmdScan']);
@@ -449,7 +515,7 @@ function PluginSheet({ plugin: p, params, setParams, active, consoleBuild, openC
     const recommended = p.args.filter(a => !a.optional || recommendedNames.includes(a.name));
     const rest = p.args.filter(a => !recommended.includes(a));
     const renderArg=(a:Plugin['args'][number])=><PluginArgument key={a.name} argument={a} params={params} setParams={setParams}/>;
-    const memmapAllProcesses = p.id === WINDOWS_MEMMAP && params.dump === true && String(params.pid ?? '').trim() === '';
+    const memmapAllProcesses = needsDumpWarning(p.id, params);
     const quote=(v:unknown)=>"'"+String(v).replaceAll("'","''")+"'";
     const preview=Object.entries(params).filter(([,v])=>v!==''&&v!==false).flatMap(([key,v])=>v===true?['--'+key]:Array.isArray(v)?['--'+key,...v]:['--'+key,String(v)]).map(quote).join(' ');
 
@@ -500,8 +566,11 @@ function CaseResultsHeader({caseId, searchQueries, openResult, choosePlugin}: {
     </>;
 }
 
-function Results({ openSettings, historyScroll,historyFilters, focusRow,finishFocusRow,pipelineFor, active, runs, current, plugins, bookmarks, select, openPlugin, cancel, retry, removeRun, refreshBookmarks, notify, failure }: SharedProps & {
+function Results({ openLinked, timeline, startLog, openSettings, historyScroll,historyFilters, focusRow,finishFocusRow,pipelineFor, active, runs, current, plugins, bookmarks, select, openPlugin, cancel, retry, removeRun, refreshBookmarks, notify, failure }: SharedProps & {
     openSettings:()=>void;
+    openLinked:(id:string,index:number)=>void;
+    timeline:(pid:number)=>void;
+    startLog:boolean;
     historyScroll:Map<string,number>;
     historyFilters:Map<string,string>;
     pipelineFor:(r:Run,edit?:boolean)=>void;
@@ -518,7 +587,7 @@ function Results({ openSettings, historyScroll,historyFilters, focusRow,finishFo
     refreshBookmarks: () => Promise<void>;
     notify: (s: string) => void;
 }) {
-    const [query, setQuery] = useState(''), [page, setPage] = useState(0), [sort, setSort] = useState(''), [direction, setDirection] = useState('asc'), [selectedTab, setTab] = useState<string|null>(null), [logs, setLogs] = useState({ text: '', error: '', command: '', worker_command: '' }), [row, setRow] = useState<ResultRow | null>(null), [hidden, setHidden] = useState<string[]>([]), [columnMenu, setColumnMenu] = useState(false), [note, setNote] = useState(''), [exportMenu, setExportMenu] = useState(false);
+    const [query, setQuery] = useState(''), [page, setPage] = useState(0), [sort, setSort] = useState(''), [direction, setDirection] = useState('asc'), [selectedTab, setTab] = useState<string|null>(startLog?'log':null), [logs, setLogs] = useState({ text: '', error: '', command: '', worker_command: '' }), [row, setRow] = useState<ResultRow | null>(null), [hidden, setHidden] = useState<string[]>([]), [columnMenu, setColumnMenu] = useState(false), [exportMenu, setExportMenu] = useState(false);
     const [artifacts, setArtifacts] = useState<ExtractedFile[]|null>(null);
     const [artifactError, setArtifactError] = useState('');
     const [artifactAttempt, setArtifactAttempt] = useState(0);
@@ -601,7 +670,6 @@ function Results({ openSettings, historyScroll,historyFilters, focusRow,finishFo
     const fetching=!!current&&!ready&&!error,summary=pageSummary(total,page,ready);
     const exportReady=completed&&searchInput===query&&(tab!=='table'||ready);
     const inspectorRef=useRef<HTMLElement|null>(null);
-    const observationText=useRef('');
     useDialogFocus(inspectorRef,()=>setRow(null),!!row && !!current);
     useEffect(()=>{
         if(!current||tab!=='table')return;
@@ -637,19 +705,21 @@ function Results({ openSettings, historyScroll,historyFilters, focusRow,finishFo
         api<ResultRow>(`/runs/${focusRow.runId}/rows/${focusRow.index}?display=true`,{signal:controller.signal}).then(result=>{
             if(controller.signal.aborted)return;
             setRow(result);
-            setNote(observationText.current=bookmarks.find(b=>b.run_id===focusRow.runId&&b.row_idx===result.index)?.note||'');
         }).catch(error=>{if(!controller.signal.aborted)failure(error)})
           .finally(()=>{if(!controller.signal.aborted)finishFocusRow(focusRow)});
         return()=>controller.abort();
-    },[focusRow,current?.id,bookmarks,failure,finishFocusRow]);
-    function inspect(r: ResultRow) { setRow(r); setNote(observationText.current=bookmarks.find(b => b.run_id === current?.id && b.row_idx === r.index)?.note || ''); }
-    async function saveRow(r:ResultRow,text?:string){
-        if(!current||pendingSaves.current.has(r.index))return;
+    },[focusRow,current?.id,failure,finishFocusRow]);
+    function inspect(r: ResultRow) { setRow(r); }
+    async function saveRow(r:ResultRow,observation?:ObservationInput){
+        if(!current||pendingSaves.current.has(r.index)){
+            if(observation) throw new Error(tr('Сохраняем заметки…'));
+            return;
+        }
         pendingSaves.current.add(r.index);setSavingRows(new Set(pendingSaves.current));
-        try{await post(`/cases/${active.id}/bookmarks`,{run_id:current.id,row_idx:r.index,note:text});
+        try{await post(`/cases/${active.id}/bookmarks`,{run_id:current.id,row_idx:r.index,...observation});
             setSavedRows(old=>new Set([...old,r.index]));notify(tr('Строка {0} сохранена в закладки',r.index+1));
-            await refreshBookmarks();
-        }catch(e){failure(e)}finally{pendingSaves.current.delete(r.index);setSavingRows(new Set(pendingSaves.current))}
+            await refreshBookmarks().catch(failure);
+        }catch(e){if(observation)throw e;failure(e)}finally{pendingSaves.current.delete(r.index);setSavingRows(new Set(pendingSaves.current))}
     }
     const visible = columns.filter(c => !hidden.includes(c)), treeColumn=['ImageFileName','Process','Name'].find(c=>visible.includes(c))??visible[0];
     const pidText = String(row?.data.PID ?? row?.data.Pid ?? row?.data.pid ?? '');
@@ -739,81 +809,10 @@ function Results({ openSettings, historyScroll,historyFilters, focusRow,finishFo
                         : <Empty icon={FolderOpen} title={tr("Извлечённых файлов нет")} text={mapOnly ? '' : tr("Плагины с опциями извлечения сохраняют файлы в отдельный каталог запуска. Здесь будут доступны ссылки на них.")}/>}
                 </div>}</>}</section></div>
     {context&&<ResultContextMenu target={context} close={()=>setContext(null)} copy={copyResult}/>}
-    {row && current && <div className="sheet-backdrop" onClick={() => setRow(null)}><section ref={inspectorRef} className="plugin-sheet row-sheet" role="dialog" aria-modal="true" aria-label={tr("Подробности строки")} onClick={e => e.stopPropagation()}><div className="sheet-top"><span>{tr("ИНСПЕКТОР АРТЕФАКТА")}</span><IconButton title={tr("Закрыть инспектор")} onClick={() => setRow(null)}><X size={20}/></IconButton></div><div className="sheet-content"><div className="eyebrow">{current.plugin.split('.').at(-1)} / ROW {row.index + 1}</div><h2>{String(row.data.ImageFileName || row.data.Process || row.data.Owner || row.data.Variable || row.data.Name || tr("Подробности строки"))}</h2>{pid !== undefined && <span className="pid-pill">PID {String(pid)}</span>}<p className="address-note">{tr(current.purpose==='pipeline'&&current.params.source==='image'?'Offset — смещение байтов в исходном файле.':'Адреса и смещения заданы плагином. Они могут относиться к виртуальной или физической памяти и не равны смещению в файле.')}</p>{dumpFiles && <FileScanPivot key={'dumpfiles:'+current.id+':'+row.index} runId={current.id} rowIndex={row.index} failure={failure}
-            open={(parameter,addresses)=>{setRow(null);openPlugin(dumpFiles,{[parameter]:addresses});}}/>}<dl className="row-details">{Object.entries(row.data).map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{value(v)}</dd></div>)}</dl>{pid !== undefined && <><h3 className="small-heading">{tr("Продолжить исследование PID")} {String(pid)}</h3><div className="pid-actions">{pidTools.map(({plugin, params}) => <button key={plugin.id} onClick={() => { setRow(null); openPlugin(plugin, params); }}><Terminal size={14}/>{params.dump ? tr('Извлечь память процесса') : plugin.name}<ArrowUpRight size={13}/></button>)}</div></>}<h3 className="small-heading">{tr("Заметка аналитика")}</h3><ObservationNote key={current.id+":"+row.index} initial={note} change={text=>{observationText.current=text}}/><div className="row-source"><Hash size={13}/><span>{tr("Запуск")} {current.id} {tr("\u00B7 строка")} {row.index + 1}<small>{tr("Источник и параметры сохраняются вместе с наблюдением.")}</small></span></div></div><div className="sheet-bottom"><button className="button secondary" onClick={() => api<string>(`/runs/${current.id}/rows/${row.index}/json`).then(text=>navigator.clipboard.writeText(text)).then(() => notify(tr("JSON строки скопирован"))).catch(failure)}><Copy size={15}/>JSON</button><button className="button primary" onClick={() => saveRow(row, observationText.current)}><BookMarked size={15}/>{tr("Сохранить наблюдение")}</button></div></section></div>}
+    {row && current && <div className="sheet-backdrop" onClick={() => setRow(null)}><section ref={inspectorRef} className="plugin-sheet row-sheet" role="dialog" aria-modal="true" aria-label={tr("Подробности строки")} onClick={e => e.stopPropagation()}><div className="sheet-top"><span>{tr("ИНСПЕКТОР АРТЕФАКТА")}</span><IconButton title={tr("Закрыть инспектор")} onClick={() => setRow(null)}><X size={20}/></IconButton></div><div className="sheet-content"><div className="eyebrow">{current.plugin.split('.').at(-1)} / ROW {row.index + 1}</div><h2>{String(row.data.ImageFileName || row.data.Process || row.data.Owner || row.data.Variable || row.data.Name || tr("Подробности строки"))}</h2>{pid !== undefined && <ProcessCard key={current.id+':'+row.index} pid={pid} caseId={active.id} open={openLinked} timeline={timeline}
+           revision={runs.filter(r=>r.status==='completed').map(r=>r.id).join(',')+':'+bookmarks.length}/>}<p className="address-note">{tr(current.purpose==='pipeline'&&current.params.source==='image'?'Offset — смещение байтов в исходном файле.':'Адреса и смещения заданы плагином. Они могут относиться к виртуальной или физической памяти и не равны смещению в файле.')}</p>{dumpFiles && <FileScanPivot key={'dumpfiles:'+current.id+':'+row.index} runId={current.id} rowIndex={row.index} failure={failure}
+            open={(parameter,addresses)=>{setRow(null);openPlugin(dumpFiles,{[parameter]:addresses});}}/>}<dl className="row-details">{Object.entries(row.data).map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{value(v)}</dd></div>)}</dl>{pid !== undefined && <><h3 className="small-heading">{tr("Продолжить исследование PID")} {String(pid)}</h3><div className="pid-actions">{pidTools.map(({plugin, params}) => <button key={plugin.id} onClick={() => { setRow(null); openPlugin(plugin, params); }}><Terminal size={14}/>{params.dump ? tr('Извлечь память процесса') : plugin.name}<ArrowUpRight size={13}/></button>)}</div></>}<h3 className="small-heading">{tr("Заметка аналитика")}</h3><ObservationNote key={current.id+":"+row.index} caseId={active.id} runId={current.id} row={row.index} bookmarks={bookmarks} save={input=>saveRow(row,input)} failure={failure}/><div className="row-source"><Hash size={13}/><span>{tr("Запуск")} {current.id} {tr("\u00B7 строка")} {row.index + 1}<small>{tr("Источник и параметры сохраняются вместе с наблюдением.")}</small></span></div></div><div className="sheet-bottom"><button className="button secondary" onClick={() => api<string>(`/runs/${current.id}/rows/${row.index}/json`).then(text=>navigator.clipboard.writeText(text)).then(() => notify(tr("JSON строки скопирован"))).catch(failure)}><Copy size={15}/>JSON</button><button className="button primary" type="submit" form="observation-editor" disabled={savingRows.has(row.index)}><BookMarked size={15}/>{tr("Сохранить наблюдение")}</button></div></section></div>}
   </>;
-}
-function BookmarksView({ active, bookmarks, openResult, reload, failure }: {
-    active: Case;
-    bookmarks: Bookmark[];
-    openResult: (id: string,index?:number) => void;
-    reload: () => Promise<void>;
-    notify: (s: string) => void;
-    failure: (e: unknown) => void;
-    reloadCases: () => Promise<unknown>;
-}) {
-    const [noteQuery, setNoteQuery] = useState('');
-    const query = noteQuery.trim().toLowerCase();
-    const filtered = query ? bookmarks.filter(bookmark => [bookmark.note, bookmark.plugin, ...Object.values(bookmark.data)].some(item => value(item).toLowerCase().includes(query))) : bookmarks;
-    const grouped = new Map<string, Bookmark[]>();
-    for (const bookmark of filtered) {
-        const group = grouped.get(bookmark.plugin) ?? [];
-        group.push(bookmark);
-        grouped.set(bookmark.plugin, group);
-    }
-    return <><div className="page-heading"><div><div className="eyebrow">{tr('Блокнот аналитика')}</div><h1>{tr("Наблюдения и заметки")}<span>.</span></h1><p>{tr("Сохранённые наблюдения, доказательства и ваши выводы в одном месте.")}</p></div><a className="button secondary" href={`/api/cases/${active.id}/report`}><Download size={16}/>{tr("Отчёт HTML")}</a></div><div className="notebook-layout"><section><div className="section-heading"><h2>{tr("Наблюдения")}<span className="count-pill">{query ? `${filtered.length} / ${bookmarks.length}` : bookmarks.length}</span></h2></div>{bookmarks.length > 0 && <label className="search-input observation-search"><Search size={15}/><input value={noteQuery} onChange={event => setNoteQuery(event.target.value)} aria-label={tr("Поиск по наблюдениям")} placeholder={tr("Поиск по наблюдениям")}/></label>}{filtered.length ? Array.from(grouped, ([plugin, group]) => <details open className="bookmark-group" key={plugin}>
-        <summary><strong>{plugin.split('.').at(-1)}</strong><span className="count-pill">{group.length}</span></summary>
-        <div className="bookmark-group-items">{group.map(b => <article className="bookmark-card" key={b.id}><div className="bookmark-heading"><span className="bookmark-icon"><BookMarked size={17}/></span><div><h3>{String(b.data.ImageFileName || b.data.Process || b.data.Owner || b.data.Variable || b.data.Name || b.plugin.split('.').at(-1))}</h3><span>{b.plugin} {tr("\u00B7 строка")} {b.row_idx + 1}</span></div><IconButton title={tr("Удалить закладку")} onClick={() => api(`/bookmarks/${b.id}`, { method: 'DELETE' }).then(reload).catch(failure)}><Trash2 size={15}/></IconButton></div><div className="bookmark-values">{Object.entries(b.data).slice(0, 5).map(([k, v]) => <span key={k}><small>{k}</small><strong>{short(value(v), 50)}</strong></span>)}</div>{b.note && <p className="bookmark-note">{b.note}</p>}<button className="text-button" onClick={() => openResult(b.run_id,b.row_idx)}>{tr("Открыть исходный результат")}<ArrowRight size={14}/></button></article>)}</div></details>) : <section className="panel">{query ? <p className="workspace-muted observation-empty">{tr("Ничего не найдено")}</p> : <Empty icon={BookMarked} title={tr("Сохраните первое наблюдение")} text={tr("В результатах нажмите на строку или значок закладки. Сохранится ссылка на конкретный запуск и исходные данные.")}/>}</section>}</section><aside className="panel case-notes"><NotebookEditor scope={active.id} title={tr("Заметки кейса")}/></aside></div></>;
-}
-type TimelineEvent = {
-    time: string;
-    field: string;
-    original: string;
-    plugin: string;
-    run_created: string;
-    run_id: string;
-    row_idx: number;
-    data: Record<string, unknown>;
-};
-function TimelineView({ active, runs, openResult, failure }: SharedProps & {
-    openResult: (id: string,index?:number) => void;
-}) {
-    type Page={events:TimelineEvent[];total:number;offset:number;limit:number};
-    const [response,setResponse]=useState<{key:string;data:Page}|null>(null);
-    const [loadError,setLoadError]=useState<{key:string;message:string}|null>(null);
-    const [mode,setMode]=useState('artifacts'),[q,setQ]=useState(''),[search,setSearch]=useState(''),[runFilter,setRunFilter]=useState('latest');
-    const [eventPage,setEventPage]=useState(0),[attempt,setAttempt]=useState(0);
-    const complete=runs.filter(r=>r.status==='completed').length;
-    const key=JSON.stringify([active.id,complete,search,eventPage,attempt,runFilter]);
-    useEffect(()=>{const timer=setTimeout(()=>{setSearch(q);setEventPage(0)},250);return()=>clearTimeout(timer)},[q]);
-    useEffect(()=>{setEventPage(0)},[active.id,complete]);
-    useEffect(()=>{
-        if(mode!=='artifacts')return;
-        const controller=new AbortController();
-        const params=new URLSearchParams({offset:String(eventPage*100),limit:'100',q:search,scope:runFilter==='latest'?'latest':'all'});if(!['latest','all'].includes(runFilter))params.set('run_id',runFilter);
-        api<Page>(`/cases/${active.id}/timeline?display=true&${params}`,{signal:controller.signal}).then(data=>{
-            if(controller.signal.aborted)return;
-            if(eventPage>0&&eventPage*100>=data.total){setEventPage(Math.max(0,Math.ceil(data.total/100)-1));return}
-            setResponse({key,data});setLoadError(null);
-        }).catch(error=>{if(!controller.signal.aborted){setLoadError({key,message:String(error instanceof Error?error.message:error)});failure(error)}});
-        return()=>controller.abort();
-    },[key,mode,failure]);
-    const ready=response?.key===key&&q===search,events=ready?response.data.events:[],total=ready?response.data.total:0;
-    const error=loadError?.key===key?loadError.message:'';
-    const runEvents=runs.slice().reverse().filter(r=>[r.plugin,r.status,r.created].some(v=>v.toLowerCase().includes(q.toLowerCase())));
-    const pages=Math.max(1,Math.ceil(total/100));
-    return <>
-        <div className="page-heading"><div><h1>{tr('Временная шкала')}<span>.</span></h1><p>{tr('Сопоставляйте временные поля артефактов с их источниками.')}</p></div><span className="count-pill"><Clock3 size={15}/>{mode==='runs'?runEvents.length:ready?total:'…'} {tr('событий')}</span></div>
-        <div className="timeline-toolbar"><div className="segmented"><button className={mode==='artifacts'?'selected':''} onClick={()=>setMode('artifacts')}>{tr('Артефакты памяти')}</button><button className={mode==='runs'?'selected':''} onClick={()=>setMode('runs')}>{tr('Ход исследования')}</button></div><label className="search-input"><Search size={15}/><input maxLength={512} placeholder={tr('Фильтр событий…')} value={q} onChange={e=>setQ(e.target.value)}/>{q&&<button title={tr('Сбросить фильтр')} aria-label={tr('Сбросить фильтр')} onClick={()=>setQ('')}><X size={15}/></button>}</label></div>
-        {mode==='artifacts'&&<label className="timeline-run-filter">{tr('Источники событий')}<select aria-label={tr('Источники событий')} value={runFilter} onChange={e=>{setRunFilter(e.target.value);setEventPage(0)}}><option value="latest">{tr('Последний завершённый запуск каждого плагина')}</option><option value="all">{tr('Все завершённые запуски')}</option>{runs.filter(r=>r.status==='completed').map(r=><option key={r.id} value={r.id}>{r.plugin.split('.').at(-1)} · {r.created.slice(0,10)} {time(r.created)} · #{r.id.slice(0,8)}</option>)}</select></label>}
-        <section className="panel timeline-panel" aria-busy={mode==='artifacts'&&!ready&&!error}>
-        {mode==='artifacts'? error?<div className="timeline-feedback"><p role="alert">{tr('Не удалось загрузить временную шкалу')}: {error}</p><button className="button secondary" onClick={()=>setAttempt(n=>n+1)}>{tr('Повторить')}</button></div>:!ready?<div className="timeline-feedback" role="status"><Loader2 size={20} className="spin"/><p>{tr('Загрузка временной шкалы…')}</p><small>{tr('При первом открытии индексируются временные поля сохранённых результатов.')}</small></div>:events.length?<>
-            <div className="timeline-note"><Clock3 size={14}/>{tr('Время приведено к UTC. Подпись события соответствует исходному полю плагина.')}</div>
-            <div className="timeline-event-list">{events.map(e=><button className="timeline-row" key={JSON.stringify([e.run_id,e.row_idx,e.field])} title={`${e.original} → ${e.time}`} onClick={()=>openResult(e.run_id,e.row_idx)}><span className="timeline-time"><strong>{e.time.slice(11,23)}</strong><small>{e.time.slice(0,10)} UTC</small></span><span className="timeline-node"><i/></span><span className="timeline-detail"><strong>{String(e.data.ImageFileName||e.data.Process||e.data.Owner||e.data.Variable||e.plugin.split('.').at(-1))}<span>{e.data.PID!==undefined?`PID ${e.data.PID}`:''}</span></strong><small>{e.field} · {e.plugin}{tr('· строка')} {e.row_idx+1} · #{e.run_id.slice(0,8)} · {time(e.run_created)}</small></span><ArrowUpRight size={15}/></button>)}</div>
-            <div className="table-pagination"><span>{tr('{0}–{1} из {2}',eventPage*100+1,eventPage*100+events.length,total)}</span><div><button className="text-button" disabled={!eventPage} onClick={()=>setEventPage(0)}>{tr('В начало')}</button><IconButton title={tr('Предыдущая страница')} disabled={!eventPage} onClick={()=>setEventPage(n=>n-1)}><ChevronLeft size={16}/></IconButton><span>{eventPage+1} / {pages}</span><IconButton title={tr('Следующая страница')} disabled={eventPage+1>=pages} onClick={()=>setEventPage(n=>n+1)}><ChevronRight size={16}/></IconButton><button className="text-button" disabled={eventPage+1>=pages} onClick={()=>setEventPage(pages-1)}>{tr('В конец')}</button></div></div>
-        </>:search?<Empty icon={Search} title={tr('Совпадений нет')} text={tr('Измените запрос или сбросьте фильтр. Поиск охватывает всю временную шкалу.')}/>:<Empty icon={Clock3} title={tr('Временных событий пока нет')} text={tr('Запустите плагины с временными полями, например PsList, NetScan или DllList. События без часового пояса сюда не включаются.')}/>:runEvents.length?runEvents.map(r=><button className="timeline-row" key={r.id} onClick={()=>openResult(r.id)}><span className="timeline-time"><strong>{time(r.created).replace(' UTC','')}</strong><small>{r.created.slice(0,10)} UTC</small></span><span className="timeline-node"><i/></span><span className="timeline-detail"><strong>{r.plugin.split('.').at(-1)}</strong><small>{r.plugin} · {r.row_count} {tr('строк')}</small></span><Status status={r.status}/></button>):<Empty icon={Clock3} title={tr(q?'Совпадений нет':'История начинается с первого запуска')} text={tr(q?'Измените запрос или сбросьте фильтр.':'Здесь появятся события выполнения плагинов.')}/>}
-        </section>
-    </>;
 }
 function SettingsView({ onSaved, notify, failure }: {
     health: Health | null;

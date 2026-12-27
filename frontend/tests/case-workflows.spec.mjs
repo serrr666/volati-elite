@@ -29,6 +29,7 @@ test.beforeEach(async ({page}) => {
             '/workspace/activity':{runs:[],active:[],total_runs:1,completed_runs:1},
             '/cases/A/runs':[run], '/cases/B/runs':[], '/cases/A/bookmarks':[], '/cases/B/bookmarks':[],
             '/cases/A/notebook':{text:'needle one, needle two',draft:null},
+            '/cases/A/runs/run-a/rows/0/draft':{saved:{note:'',tags:'',color:'',pinned:false},draft:null},
             '/runs/run-a/rows':{rows:[row],total:1,columns:run.columns},
             '/runs/run-a/rows/0':row,
             '/cases/A/result-search':{matches:[{run_id:run.id,plugin:run.plugin,created,index:0,column:'Name',preview:'needle',context:''}],next_cursor:null},
@@ -85,6 +86,61 @@ test('a FileScan search hit shows one extraction control and one observation edi
     await expect(inspector.getByRole('button',{name:'Открыть файл в DumpFiles'})).toHaveCount(1);
     await expect(inspector.getByRole('textbox')).toHaveCount(1);
     expect(duplicateKeys).toEqual([]);
+});
+
+test('observation drafts survive Escape, save and a second edit without auto-bookmarking', async ({page}) => {
+    let saved={note:'',tags:'',color:'',pinned:false},draft=null;
+    const writes=[];
+    await page.route('**/api/cases/A/runs/run-a/rows/0/draft',async route=>{
+        if(route.request().method()==='PUT')draft=route.request().postDataJSON();
+        await route.fulfill({json:{saved,draft}});
+    });
+    await page.route('**/api/cases/A/bookmarks*',async route=>{
+        if(route.request().method()==='POST'){
+            const data=route.request().postDataJSON();
+            writes.push(data);
+            saved={...data,tags:data.tags.join(', ')};
+            draft=null;
+        }
+        await route.fulfill({json:writes.map(b=>({...b,id:'abc',plugin:run.plugin,data:row.data}))});
+    });
+    await page.goto(origin);
+    await results(page);
+    const inspector=page.getByRole('dialog',{name:'Подробности строки'});
+    const open=()=>page.getByRole('cell',{name:'needle'}).click();
+    const note=inspector.getByRole('textbox',{name:'Заметка аналитика'});
+    await open();
+    await note.fill('pending');
+    await note.press('Escape');
+    await open();
+    await expect(note).toHaveValue('pending');
+    await expect(inspector.getByText('Черновик восстановлен')).toBeVisible();
+    expect(writes).toEqual([]);
+    await inspector.getByRole('button',{name:'Теги'}).click();
+    await inspector.getByRole('textbox',{name:'Теги'}).fill('alpha, проверка');
+    await inspector.getByRole('button',{name:'Синий'}).click();
+    await inspector.getByRole('button',{name:'Закрепить наблюдение'}).click();
+    await inspector.getByRole('button',{name:'Сохранить наблюдение'}).click();
+    await expect.poll(()=>writes.length).toBe(1);
+    expect(writes[0]).toMatchObject({note:'pending',tags:['alpha','проверка'],color:'blue',pinned:true});
+    await note.fill('second draft');
+    await inspector.getByRole('button',{name:'Закрыть инспектор'}).click();
+    await open();
+    await expect(note).toHaveValue('second draft');
+    await inspector.getByRole('button',{name:'Сбросить черновик'}).click();
+    await expect(note).toHaveValue('pending');
+    await note.press('Escape');
+    await page.getByRole('navigation').getByRole('button',{name:/Закладки/}).click();
+    await expect(page.getByText('Закреплённые',{exact:true})).toBeVisible();
+    await page.getByRole('button',{name:'#alpha'}).click();
+    await expect(page.getByRole('textbox',{name:'Поиск по наблюдениям'})).toHaveValue('#alpha');
+    const editor=page.getByRole('textbox',{name:'Текст расследования'});
+    await expect(editor).toBeEnabled();
+    await page.getByRole('combobox',{name:'Ссылка на наблюдение'}).selectOption('abc');
+    await expect(editor).toHaveValue(/\[\[#\^obs-abc\|PsList · 1\]\]/);
+    await page.getByRole('button',{name:'PsList · 1',exact:true}).click();
+    await expect(note).toHaveValue('pending');
+    expect(writes.length).toBe(1);
 });
 
 test('opening the active case again keeps its selected result available', async ({page}) => {

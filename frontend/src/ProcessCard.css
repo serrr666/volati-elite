@@ -1,0 +1,28 @@
+.process-card {margin:8px 0 12px;color:var(--text);font-size:13px}
+.process-card .pc-trigger,.process-card .pc-time,.process-card .pc-rows button{display:flex;align-items:center;text-align:left;gap:8px;font:inherit;cursor:pointer;background:transparent;border:0;color:inherit;padding:5px 0}
+.process-card .pc-trigger .pid-pill{margin:0}
+.pc-trigger svg{color:var(--muted);transition:transform .18s}
+.pc-trigger[aria-expanded=true] svg{transform:rotate(180deg)}
+.process-card section{border:1px solid var(--border);border-radius:11px;padding:8px 13px;margin:6px 0;background:var(--bg)}
+.process-card section p{color:var(--muted);font-size:12px;line-height:1.55;margin:5px 0 10px}
+.process-card section .pc-alert,.process-card .pc-time,.process-card .pc-trigger:hover,.pc-sources summary:hover{color:var(--accent)}
+.pc-sources{border-top:1px solid var(--border-soft)}
+.pc-sources summary{cursor:pointer;display:flex;align-items:center;gap:9px;padding:10px 0;list-style:none;font-weight:550}
+.pc-sources summary:before{content:'›';font-size:15px;color:var(--muted)}
+.pc-sources[open] summary:before{transform:rotate(90deg)}
+.pc-sources summary span{flex:1;overflow-wrap:anywhere}
+.pc-sources small{color:var(--muted);font-weight:400;font-variant-numeric:tabular-nums}
+.pc-sources b{background:var(--panel2);padding:2px 6px;border-radius:5px;font-weight:550;font-size:12px}
+.pc-rows{max-height:215px;overflow:auto;margin-bottom:8px}
+.process-card .pc-rows button{width:100%;padding:7px;line-height:1.5;border-radius:6px;font-size:12px}
+.pc-rows button:hover,.pc-rows button:focus-visible{background:var(--hover)}
+.pc-rows span{flex:1;overflow-wrap:anywhere;white-space:pre-wrap}
+.pc-rows em{display:block;color:var(--accent)}
+.pc-rows svg{color:var(--accent);flex:none}
+.start-capabilities .training-link{margin-inline-start:auto;display:inline-flex;align-items:center;gap:7px;font-size:inherit;color:var(--muted);text-transform:none;letter-spacing:normal}
+.start-capabilities .training-link:hover{color:var(--accent)}
+.start-capabilities:has(.training-link){flex-wrap:wrap}
+.statusbar .queue-link{display:inline-flex;align-items:center;gap:6px;color:inherit;cursor:pointer}
+.statusbar .queue-link:hover,.statusbar .queue-link[aria-expanded=true]{color:var(--accent)}
+.detection-text .recheck-link{margin-top:7px}
+.case-search-progress{display:flex;align-items:center;gap:12px;justify-content:space-between;font-size:12px;color:var(--muted)}

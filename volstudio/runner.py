@@ -173,14 +173,55 @@ def update_active_run(run_id, **values):
                (*values.values(),run_id))
 
 
-def execute(run):
-    run_id = run["id"]
+# Explicitly reordered jobs precede new arrivals. Creation time stays immutable
+# for history and reports, including when two queued runs share a timestamp.
+QUEUE_ORDER = "r.queue_position IS NULL, r.queue_position, r.created, r.rowid"
+
+
+def move_pending(run_id, neighbor_id, direction):
+    with PROCESS_LOCK, db.LOCK, db.connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        rows = connection.execute(f"SELECT r.id,r.queue_position FROM runs r WHERE r.status='queued' ORDER BY {QUEUE_ORDER}").fetchall()
+        ids = [row['id'] for row in rows]
+        if run_id not in ids:
+            return False
+        index = ids.index(run_id)
+        destination = index + (-1 if direction == 'up' else 1)
+        if not 0 <= destination < len(ids) or ids[destination] != neighbor_id:
+            return False
+        ids[index], ids[destination] = ids[destination], ids[index]
+        positions = {row['id']: row['queue_position'] for row in rows}
+        connection.executemany("UPDATE runs SET queue_position=? WHERE id=? AND status='queued'",
+                               [(i, key) for i, key in enumerate(ids) if positions[key] != i])
+    WAKE.set()
+    return True
+
+
+def execute(run=None):
+    # Select and claim under the same lock as moves and cancellations. Never
+    # start a stale selection after a successful change to the queue.
     with PROCESS_LOCK:
-        state = db.one("SELECT status FROM runs WHERE id=?", (run_id,))
-        if STOP.is_set() or not state or state["status"] != "queued":
-            return
-        db.update_run(run_id, started=db.now(), status="running", progress=0, message="Preparing analysis")
-        EXECUTING.add(run_id)
+        if STOP.is_set():
+            return False
+        if run is None:
+            run = db.one(f"""SELECT r.* FROM runs r JOIN cases c ON c.id=r.case_id
+                            WHERE r.status='queued' AND (c.hash_status='complete' OR c.kind='demo'
+                            OR (r.purpose='pipeline' AND json_extract(r.params,'$.source')='results'))
+                            ORDER BY {QUEUE_ORDER} LIMIT 1""")
+        if not run:
+            return False
+        with db.LOCK, db.connection() as connection:
+            updated = connection.execute("""UPDATE runs SET started=?,status='running',progress=0,message='Preparing analysis'
+                                            WHERE id=? AND status='queued'""", (db.now(),run['id']))
+            if not updated.rowcount:
+                return False
+        EXECUTING.add(run['id'])
+    _execute_claimed(run)
+    return True
+
+
+def _execute_claimed(run):
+    run_id = run["id"]
     sources = ExitStack()
     try:
         case = db.one("SELECT * FROM cases WHERE id=?", (run["case_id"],))
@@ -333,13 +374,7 @@ def execute(run):
 
 def worker():
     while not STOP.is_set():
-        run = db.one("""SELECT r.* FROM runs r JOIN cases c ON c.id=r.case_id
-                       WHERE r.status='queued' AND (c.hash_status='complete' OR c.kind='demo'
-                       OR (r.purpose='pipeline' AND json_extract(r.params,'$.source')='results'))
-                       ORDER BY r.created LIMIT 1""")
-        if run:
-            execute(run)
-        else:
+        if not execute():
             WAKE.wait(0.5)
             WAKE.clear()
 
@@ -354,19 +389,35 @@ def start():
 
 
 def cancel(run_id):
+    return bool(cancel_many([run_id], pending_only=False))
+
+
+def cancel_many(run_ids, pending_only):
+    # Only cancel the confirmed snapshot. A pending-only request must never
+    # terminate a job that started while the confirmation was visible.
+    requested = set(run_ids)
+    cancelled = []
     with PROCESS_LOCK:
-        row = db.one("SELECT status,case_id,purpose FROM runs WHERE id=?", (run_id,))
-        if not row or row["status"] not in ("queued", "running", "indexing"):
-            return False
-        db.update_run(run_id, status="cancelled", finished=db.now(), message="Cancelled by analyst")
-        if row.get('purpose') in ('detection-banners','detection-windows'):
-            phase='banners' if row['purpose']=='detection-banners' else 'windows'
-            db.execute("UPDATE cases SET detect_status='cancelled',detect_message=? WHERE id=? AND detect_status=?",
-                       ('Определение образа отменено. Нажмите повторное определение, чтобы продолжить.',row['case_id'],phase))
-        proc = PROCESSES.get(run_id)
-        if proc and proc.poll() is None:
-            kill_tree(proc)
-    return True
+        with db.LOCK, db.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute("""SELECT id,status,case_id,purpose FROM runs
+                                         WHERE status IN ('queued','running','indexing')""").fetchall()
+            finished = db.now()
+            for row in rows:
+                if row['id'] not in requested or (pending_only and row['status'] != 'queued'):
+                    continue
+                cancelled.append(row['id'])
+                connection.execute("""UPDATE runs SET status='cancelled',finished=?,message='Cancelled by analyst'
+                                      WHERE id=?""", (finished,row['id']))
+                if row['purpose'] in ('detection-banners','detection-windows'):
+                    phase = 'banners' if row['purpose']=='detection-banners' else 'windows'
+                    connection.execute("UPDATE cases SET detect_status='cancelled',detect_message=? WHERE id=? AND detect_status=?",
+                                       ('Определение образа отменено. Нажмите повторное определение, чтобы продолжить.',row['case_id'],phase))
+        for run_id in cancelled:
+            proc = PROCESSES.get(run_id)
+            if proc and proc.poll() is None:
+                kill_tree(proc)
+    return cancelled
 
 
 def kill_tree(proc):
